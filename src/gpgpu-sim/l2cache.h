@@ -41,6 +41,7 @@
 #include <string>
 #include <unordered_set>
 #include "../abstract_hardware_model.h"
+#include "cache_line_counter.h"
 #include "dram.h"
 #include "gpu-cache.h"
 #include "mem_latency_stat.h"
@@ -394,6 +395,9 @@ class memory_sub_partition {
 
   void forward_write_to_peer_chiplet(mem_fetch *mf);
 
+  cache_line_counter &get_line_counter() { return m_line_counter; }
+  const cache_line_counter &get_line_counter() const { return m_line_counter; }
+
  private:
   // data
   unsigned m_id;  //< the global sub partition ID
@@ -443,6 +447,9 @@ class memory_sub_partition {
   L2RequestCoalescer *m_lrc;
 
   bool m_chiplet_disabled;
+
+  // Per-line (set index, tag) saturating counters
+  cache_line_counter m_line_counter;
 };
 
 class L2interface : public mem_fetch_interface {
