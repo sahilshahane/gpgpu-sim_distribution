@@ -30,6 +30,7 @@
 #define MEM_FETCH_H
 
 #include <bitset>
+#include <cassert>
 #include <memory>
 #include <vector>
 #include "../abstract_hardware_model.h"
@@ -152,7 +153,31 @@ class mem_fetch {
   static void *operator new(size_t size);
   static void operator delete(void *ptr) noexcept;
 
+  // A read accepted by its home L2 bank (hit or miss) owes a line-counter
+  // update, applied when the reply actually leaves the bank
+  // (memory_sub_partition::pop()). line_alloc_time identifies the residency
+  // of the line it read.
+  void set_line_counter_read(int delta, unsigned long long line_alloc_time) {
+    assert(!m_line_counter_read_pending);
+    m_line_counter_read_pending = true;
+    m_line_counter_delta = delta;
+    m_line_counter_alloc_time = line_alloc_time;
+  }
+  void clear_line_counter_read() {
+    assert(m_line_counter_read_pending);
+    m_line_counter_read_pending = false;
+  }
+  bool line_counter_read_pending() const { return m_line_counter_read_pending; }
+  int get_line_counter_delta() const { return m_line_counter_delta; }
+  unsigned long long get_line_counter_alloc_time() const {
+    return m_line_counter_alloc_time;
+  }
+
  private:
+  bool m_line_counter_read_pending;
+  int m_line_counter_delta;
+  unsigned long long m_line_counter_alloc_time;
+
   static std::vector<void *> s_free_list;
   // request source information
   unsigned m_request_uid;

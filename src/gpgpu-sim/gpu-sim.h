@@ -34,6 +34,8 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <cassert>
+#include <climits>
 #include <fstream>
 #include <iostream>
 #include <list>
@@ -313,6 +315,10 @@ class memory_config {
                            shader_config);
     m_L2_config.init(&m_address_mapping);
 
+    assert(l2_line_counter_max >= 1 && "-l2_line_counter_max must be >= 1");
+    assert(l2_line_counter_max <= (unsigned)INT_MAX &&
+           "-l2_line_counter_max must fit in int");
+
     m_valid = true;
 
     sscanf(write_queue_size_opt, "%d:%d:%d",
@@ -362,6 +368,12 @@ class memory_config {
   chiplet_tpc_mapping chiplet_interleave;
   unsigned inter_chiplet_queue_size;
   unsigned inter_chiplet_queue_latency;
+
+  // Per-line read counter at the home L2 bank (see cache_line_counter.h)
+  bool l2_line_counter_enabled;
+  unsigned l2_line_counter_max;           // saturating ceiling
+  int l2_line_counter_local_read_delta;   // read from an SM in this chiplet
+  int l2_line_counter_remote_read_delta;  // read forwarded from peer chiplet
 
   unsigned rop_latency;
   unsigned dram_latency;

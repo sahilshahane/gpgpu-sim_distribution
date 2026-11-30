@@ -87,6 +87,9 @@ mem_fetch::mem_fetch(const mem_access_t &access, const warp_inst_t *inst,
     m_src_chiplet = 0;
   }
   m_type = m_access.is_write() ? WRITE_REQUEST : READ_REQUEST;
+  m_line_counter_read_pending = false;
+  m_line_counter_delta = 0;
+  m_line_counter_alloc_time = 0;
   m_timestamp = cycle;
   m_timestamp2 = 0;
   m_status = MEM_FETCH_INITIALIZED;
@@ -134,6 +137,9 @@ mem_fetch::mem_fetch(const mem_access_t &access,
     m_src_chiplet = 0;
   }
   m_type = m_access.is_write() ? WRITE_REQUEST : READ_REQUEST;
+  m_line_counter_read_pending = false;
+  m_line_counter_delta = 0;
+  m_line_counter_alloc_time = 0;
   m_timestamp = cycle;
   m_timestamp2 = 0;
   m_status = MEM_FETCH_INITIALIZED;
@@ -148,7 +154,13 @@ mem_fetch::mem_fetch(const mem_access_t &access,
   }
 }
 
-mem_fetch::~mem_fetch() { m_status = MEM_FETCH_DELETED; }
+mem_fetch::~mem_fetch() {
+  // A recorded line counter read must be applied (or dropped as stale) in
+  // memory_sub_partition::pop() before its mem_fetch goes away.
+  assert(!m_line_counter_read_pending &&
+         "mem_fetch deleted with an unapplied line counter read");
+  m_status = MEM_FETCH_DELETED;
+}
 
 #define MF_TUP_BEGIN(X) static const char *Status_str[] = {
 #define MF_TUP(X) #X

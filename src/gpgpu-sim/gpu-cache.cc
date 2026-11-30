@@ -217,6 +217,45 @@ void tag_array::init(int core_id, int type_id) {
   m_type_id = type_id;
   is_used = false;
   m_dirty = 0;
+  m_line_counter = nullptr;
+}
+
+void tag_array::allocate_line(unsigned idx, new_addr_type addr, unsigned time,
+                              mem_access_sector_mask_t mask) {
+  assert(idx < m_config.get_num_lines());
+  if (m_line_counter) {
+    const unsigned set_index = idx / m_config.m_assoc;
+    assert(set_index == m_config.set_index(addr));
+    cache_block_t *victim = m_lines[idx];
+    // probe() never picks a reserved line as a victim.
+    assert(!victim->is_reserved_line());
+    // The victim is evicted here, and its entry leaves with it. A fully
+    // invalid line is skipped: its stale tag may since have been re-allocated
+    // into another way of this set.
+    if (!victim->is_invalid_line()) {
+      m_line_counter->reset(set_index, victim->m_tag);
+    }
+    // Entries exist only for resident lines, and addr just missed, so the line
+    // being brought in starts at 0 (no entry).
+    assert(!m_line_counter->contains(set_index, m_config.tag(addr)));
+  }
+  m_lines[idx]->allocate(m_config.tag(addr), m_config.block_addr(addr), time,
+                         mask);
+}
+
+bool tag_array::find_resident_line(new_addr_type addr,
+                                   unsigned long long *alloc_time) const {
+  assert(alloc_time);
+  const unsigned set_index = m_config.set_index(addr);
+  const new_addr_type tag = m_config.tag(addr);
+  for (unsigned way = 0; way < m_config.m_assoc; way++) {
+    cache_block_t *line = m_lines[set_index * m_config.m_assoc + way];
+    if (line->m_tag == tag && !line->is_invalid_line()) {
+      *alloc_time = line->get_alloc_time();
+      return true;
+    }
+  }
+  return false;
 }
 
 void tag_array::add_pending_line(mem_fetch *mf) {
@@ -369,8 +408,7 @@ enum cache_request_status tag_array::access(new_addr_type addr, unsigned time,
                            m_lines[idx]->get_dirty_sector_mask());
           m_dirty--;
         }
-        m_lines[idx]->allocate(m_config.tag(addr), m_config.block_addr(addr),
-                               time, mf->get_access_sector_mask());
+        allocate_line(idx, addr, time, mf->get_access_sector_mask());
       }
       break;
     case SECTOR_MISS:
@@ -421,8 +459,7 @@ void tag_array::fill(new_addr_type addr, unsigned time,
   // assert(status==MISS||status==SECTOR_MISS); // MSHR should have prevented
   // redundant memory request
   if (status == MISS) {
-    m_lines[idx]->allocate(m_config.tag(addr), m_config.block_addr(addr), time,
-                           mask);
+    allocate_line(idx, addr, time, mask);
   } else if (status == SECTOR_MISS) {
     assert(m_config.m_cache_type == SECTOR);
     ((sector_cache_block *)m_lines[idx])->allocate_sector(time, mask);
@@ -453,6 +490,10 @@ void tag_array::flush() {
 
   for (unsigned i = 0; i < m_config.get_num_lines(); i++)
     if (m_lines[i]->is_modified_line()) {
+      // The whole line is invalidated below, so its counter entry goes too.
+      if (m_line_counter) {
+        m_line_counter->reset(i / m_config.m_assoc, m_lines[i]->m_tag);
+      }
       for (unsigned j = 0; j < SECTOR_CHUNCK_SIZE; j++) {
         m_lines[i]->set_status(INVALID, mem_access_sector_mask_t().set(j));
       }
@@ -468,6 +509,8 @@ void tag_array::invalidate() {
   for (unsigned i = 0; i < m_config.get_num_lines(); i++)
     for (unsigned j = 0; j < SECTOR_CHUNCK_SIZE; j++)
       m_lines[i]->set_status(INVALID, mem_access_sector_mask_t().set(j));
+  // Every line is gone, so every counter entry is too.
+  if (m_line_counter) m_line_counter->clear();
 
   m_dirty = 0;
   is_used = false;

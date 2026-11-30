@@ -200,6 +200,14 @@ class l2_cache : public data_cache {
                                            std::list<cache_event> &events);
   void cycle();
 
+  void set_line_counter(cache_line_counter *counter) {
+    m_tag_array->set_line_counter(counter);
+  }
+  bool find_resident_line(new_addr_type addr,
+                          unsigned long long *alloc_time) const {
+    return m_tag_array->find_resident_line(addr, alloc_time);
+  }
+
  private:
   mem_fetch_interface *m_chiplet_port;
   uint32_t m_sub_partition_id;
@@ -434,6 +442,16 @@ class memory_sub_partition {
   friend class Chipletinterface;
 
   std::vector<mem_fetch *> breakdown_request_to_sector_requests(mem_fetch *mf);
+
+  // If mf is a read the per-line counter tracks at this bank, sets *delta to
+  // the configured local/remote read delta and returns true.
+  bool line_counter_read_delta(mem_fetch *mf, bool from_icnt, int *delta) const;
+  // Called for every read the L2 accepts (hit or miss): if it is counted at
+  // this bank, records on mf the delta it owes and its line's alloc time.
+  void record_line_counter_read(mem_fetch *mf, bool from_icnt);
+  // Applies the counter update a read reply owes, now that it is leaving the
+  // bank, provided the line it read is still resident.
+  void apply_line_counter_read(mem_fetch *mf);
 
   // This is a cycle offset that has to be applied to the l2 accesses to account
   // for the cudamemcpy read/writes. We want GPGPU-Sim to only count cycles for

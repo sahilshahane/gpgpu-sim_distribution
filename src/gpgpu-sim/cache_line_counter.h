@@ -19,9 +19,10 @@
 // access, -2 on local access, migrate when it saturates).
 class cache_line_counter {
  public:
-  explicit cache_line_counter(unsigned max_value = 7) : m_max_value(max_value) {
+  explicit cache_line_counter(unsigned max_value = 7) {
     assert(max_value >= 1 && "saturating counter needs max_value >= 1");
     assert(max_value <= (unsigned)INT_MAX && "max_value must fit in int");
+    m_max_value = max_value;
   }
 
   // Add delta (may be negative), saturating at [0, max_value].

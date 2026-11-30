@@ -456,6 +456,7 @@ memory_sub_partition::memory_sub_partition(
     std::vector<LatencyQueue<mem_fetch *>> &reply_1_to_0) {
   m_id = sub_partition_id;
   m_config = config;
+  m_line_counter = cache_line_counter(config->l2_line_counter_max);
   m_stats = stats;
   m_gpu = gpu;
   m_memcpy_cycle_offset = 0;
@@ -484,6 +485,22 @@ memory_sub_partition::memory_sub_partition(
                              m_L2interface, m_chiplet_interface, m_mf_allocator,
                              IN_PARTITION_L2_MISS_QUEUE, gpu, L2_GPU_CACHE,
                              m_id, m_chiplet_id, stats);
+
+  if (m_config->l2_line_counter_enabled) {
+    assert(!m_config->m_L2_config.disabled() &&
+           "-l2_line_counter_enabled needs an L2 cache");
+    // Reads are stamped with their line's alloc time when accepted, which
+    // needs the line allocated at miss time.
+    assert(m_config->m_L2_config.m_alloc_policy == ON_MISS &&
+           "-l2_line_counter_enabled needs an allocate-on-miss L2");
+    // A texture-only L2 lets other replies bypass it; they were never L2
+    // accesses and must not be counted.
+    assert(!m_config->m_L2_texure_only &&
+           "-l2_line_counter_enabled needs a non-texture-only L2");
+    // The tag array erases a line's entry on eviction and starts new lines
+    // at 0, so the counter only ever holds lines resident in this bank.
+    m_L2cache->set_line_counter(&m_line_counter);
+  }
 
   unsigned int icnt_L2;
   unsigned int L2_dram;
@@ -622,6 +639,11 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
         bool read_sent = was_read_sent(events);
         MEM_SUBPART_DPRINTF("Probing L2 cache Address=%llx, status=%u\n",
                             mf->get_addr(), status);
+
+        // Every read the L2 accepts at its home bank (hit or miss) owes one
+        // counter update, applied when its reply actually leaves the bank in
+        // pop(): right away for a hit, after the fill for a miss.
+        if (status != RESERVATION_FAIL) record_line_counter_read(mf, from_icnt);
 
         if (status == HIT) {
           if (!write_sent) {
@@ -967,6 +989,9 @@ void memory_sub_partition::push_direct(mem_fetch *m_req,
 
 mem_fetch *memory_sub_partition::pop() {
   mem_fetch *mf = m_L2_icnt_queue->pop();
+  // Every reply leaves the bank here: to the local crossbar, as an LRC
+  // multicast, or to the peer chiplet.
+  if (mf && mf->line_counter_read_pending()) apply_line_counter_read(mf);
   m_request_tracker.erase(mf);
   if (mf && mf->isatomic()) mf->do_atomic();
   if (mf && (mf->get_access_type() == L2_WRBK_ACC ||
@@ -1148,6 +1173,71 @@ void l2_cache::cycle() {
   m_stats.sample_cache_port_utility(data_port_busy, fill_port_busy);
   m_bandwidth_management.replenish_port_bandwidth();
 }
+bool memory_sub_partition::line_counter_read_delta(mem_fetch *mf,
+                                                   bool from_icnt,
+                                                   int *delta) const {
+  assert(mf && delta);
+  if (!m_config->l2_line_counter_enabled) return false;
+  // WRITE_FORWARDs are consumed before the L2 access path and never reach here.
+  assert(mf->get_type() == READ_REQUEST || mf->get_type() == WRITE_REQUEST);
+  // Only plain reads are counted; writes and atomics are not.
+  if (mf->get_type() != READ_REQUEST || mf->isatomic()) return false;
+
+  if (from_icnt) {
+    // fold_to_chiplet() routes every SM request to its own chiplet's L2.
+    assert(mf->get_src_chiplet() == m_chiplet_id &&
+           "local crossbar delivered a request from another chiplet");
+    // The counter lives at the line's home bank. A local read of a line homed
+    // on the peer chiplet is a replica access here; if it misses, it reaches
+    // the home bank via the peer queue and is counted there as remote.
+    if (mf->get_dest_chiplet() != m_chiplet_id) return false;
+    *delta = m_config->l2_line_counter_local_read_delta;
+  } else {
+    assert(mf->get_dest_chiplet() == m_chiplet_id);
+    assert(mf->get_src_chiplet() != m_chiplet_id &&
+           "peer queue delivered a request from this chiplet");
+    *delta = m_config->l2_line_counter_remote_read_delta;
+  }
+  return true;
+}
+
+void memory_sub_partition::record_line_counter_read(mem_fetch *mf,
+                                                    bool from_icnt) {
+  assert(mf);
+  int delta = 0;
+  if (!line_counter_read_delta(mf, from_icnt, &delta)) return;
+  // The L2 is ON_MISS (checked in the constructor), so access() allocates or
+  // reserves the line even on a miss: an accepted read always finds it, and
+  // the fill later keeps the same alloc time.
+  unsigned long long alloc_time = 0;
+  const bool resident =
+      m_L2cache->find_resident_line(mf->get_addr(), &alloc_time);
+  assert(resident && "L2 accepted a read without its line being resident");
+  (void)resident;
+  mf->set_line_counter_read(delta, alloc_time);
+}
+
+void memory_sub_partition::apply_line_counter_read(mem_fetch *mf) {
+  assert(mf && mf->line_counter_read_pending());
+  assert(m_config->l2_line_counter_enabled);
+  assert(mf->is_read_reply() && !mf->isatomic());
+  assert(mf->get_dest_chiplet() == m_chiplet_id &&
+         "line counter read recorded away from the line's home bank");
+  const new_addr_type addr = mf->get_addr();
+  // The reply may have waited (for its fill, then in m_L2_icnt_queue) long
+  // enough for the line to be evicted and maybe refilled with a new alloc
+  // time. Then the read belongs to a residency that no longer exists and is
+  // not counted.
+  unsigned long long alloc_time = 0;
+  if (m_L2cache->find_resident_line(addr, &alloc_time) &&
+      alloc_time == mf->get_line_counter_alloc_time()) {
+    const l2_cache_config &l2cfg = m_config->m_L2_config;
+    m_line_counter.update(l2cfg.set_index(addr), l2cfg.tag(addr),
+                          mf->get_line_counter_delta());
+  }
+  mf->clear_line_counter_read();
+}
+
 mem_fetch *memory_sub_partition::get_chiplet_req() const {
   if (!m_chiplet_icnt.from_peer_request()->front_ready()) {
     return nullptr;

@@ -278,6 +278,20 @@ void memory_config::reg_options(class OptionParser *opp) {
   option_parser_register(
       opp, "-inter_chiplet_queue_size", OPT_UINT32, &inter_chiplet_queue_size,
       "max entries in inter-chiplet request/reply queues", "128");
+  option_parser_register(
+      opp, "-l2_line_counter_enabled", OPT_BOOL, &l2_line_counter_enabled,
+      "track a saturating per-line read counter at the home L2 bank", "0");
+  option_parser_register(
+      opp, "-l2_line_counter_max", OPT_UINT32, &l2_line_counter_max,
+      "saturating maximum of the per-line L2 read counter", "7");
+  option_parser_register(
+      opp, "-l2_line_counter_local_read_delta", OPT_INT32,
+      &l2_line_counter_local_read_delta,
+      "counter change when an SM of the home chiplet reads the line", "-2");
+  option_parser_register(
+      opp, "-l2_line_counter_remote_read_delta", OPT_INT32,
+      &l2_line_counter_remote_read_delta,
+      "counter change when a peer-chiplet read reaches the home L2 bank", "1");
   option_parser_register(opp, "-inter_chiplet_queue_latency", OPT_UINT32,
                          &inter_chiplet_queue_latency,
                          "latency (in cycles) for inter-chiplet queue", "100");

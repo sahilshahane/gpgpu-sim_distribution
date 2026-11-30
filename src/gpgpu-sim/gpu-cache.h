@@ -36,6 +36,7 @@
 #include <stdlib.h>
 #include "../abstract_hardware_model.h"
 #include "../tr1_hash_map.h"
+#include "cache_line_counter.h"
 #include "gpu-misc.h"
 #include "mem_fetch.h"
 
@@ -992,6 +993,18 @@ class tag_array {
   void remove_pending_line(mem_fetch *mf);
   void inc_dirty() { m_dirty++; }
 
+  // Per-line counter kept in step with residency: a line's entry is erased
+  // when the line is evicted or invalidated, and a newly allocated line starts
+  // at 0 (no entry). nullptr (the default) disables the hooks.
+  void set_line_counter(cache_line_counter *counter) {
+    m_line_counter = counter;
+  }
+  // True if addr's line is resident (any sector valid, modified or reserved);
+  // *alloc_time then holds when that line was allocated, which identifies
+  // this residency (a refill after eviction gets a new alloc time).
+  bool find_resident_line(new_addr_type addr,
+                          unsigned long long *alloc_time) const;
+
  protected:
   // This constructor is intended for use only from derived classes that wish to
   // avoid unnecessary memory allocation that takes place in the
@@ -999,9 +1012,14 @@ class tag_array {
   tag_array(cache_config &config, int core_id, int type_id,
             cache_block_t **new_lines);
   void init(int core_id, int type_id);
+  // The only place a line is (re)allocated: evicts m_lines[idx], dropping its
+  // line-counter entry, and allocates it for addr (counter starts at 0).
+  void allocate_line(unsigned idx, new_addr_type addr, unsigned time,
+                     mem_access_sector_mask_t mask);
 
  protected:
   cache_config &m_config;
+  cache_line_counter *m_line_counter;
 
   cache_block_t **m_lines; /* nbanks x nset x assoc lines in total */
 
