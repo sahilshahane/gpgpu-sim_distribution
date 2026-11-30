@@ -1284,6 +1284,18 @@ gpgpu_sim::gpgpu_sim(const gpgpu_sim_config &config, gpgpu_context *ctx)
   perf_counters.add_statistics_counter(m_memory_stats->chiplet_write_fail);
   perf_counters.add_statistics_counter(m_memory_stats->L2_dram_queue_full);
 
+  // Register AFM L2 line counter counters
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_line_counter_local_reads);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_line_counter_remote_reads);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_line_counter_replica_reads);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_line_counter_applied);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_line_counter_stale);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_line_counter_saturations);
+
   // DRAM traffic per memory controller
   perf_counters.add_statistics_counter(m_memory_stats->dram_reads_per_mc);
   perf_counters.add_statistics_counter(m_memory_stats->dram_writes_per_mc);
@@ -1833,6 +1845,8 @@ void gpgpu_sim::gpu_print_stat(unsigned long long streamID) {
   m_memory_stats->print_lrc_stats();
   // Inter-chiplet stats
   m_memory_stats->print_interchip_stats();
+  // AFM per-line L2 read counter stats
+  print_l2_line_counter_stats();
   for (unsigned i = 0; i < m_memory_config->m_n_mem; i++)
     m_memory_partition_unit[i]->print(stdout);
 
@@ -2701,6 +2715,78 @@ void gpgpu_sim::handle_lrc_reply(unsigned subpartition_id, mem_fetch *mf,
                              ->get_lrc()
                              ->avg_coalescing_count());
   }
+}
+
+void gpgpu_sim::print_l2_line_counter_stats() const {
+  if (!m_memory_config->l2_line_counter_enabled) return;
+  const unsigned n_sub = m_memory_config->m_n_mem_sub_partition;
+  assert(n_sub == m_memory_sub_partition.size());
+  const unsigned max_value = m_memory_config->l2_line_counter_max;
+
+  printf("L2 line counter stats:\n");
+  const Statistics::UInt64MultiUnitStatsCounter *events[] = {
+      &m_memory_stats->l2_line_counter_local_reads,
+      &m_memory_stats->l2_line_counter_remote_reads,
+      &m_memory_stats->l2_line_counter_replica_reads,
+      &m_memory_stats->l2_line_counter_applied,
+      &m_memory_stats->l2_line_counter_stale,
+      &m_memory_stats->l2_line_counter_saturations,
+  };
+  for (const auto *c : events) {
+    printf("%s\n", c->to_string().c_str());
+    printf("%s\n", c->sum().to_string().c_str());
+  }
+
+  // Histograms indexed by counter value, summed over sub-partitions.
+  std::vector<unsigned long long> update_hist(max_value + 1, 0);
+  std::vector<unsigned long long> removed_hist(max_value + 1, 0);
+  std::vector<unsigned long long> live_hist(max_value + 1, 0);
+  for (unsigned i = 0; i < n_sub; i++) {
+    const cache_line_counter &lc =
+        m_memory_sub_partition[i]->get_line_counter();
+    assert(lc.max_value() == max_value);
+    const std::vector<unsigned long long> live = lc.live_hist();
+    for (unsigned v = 0; v <= max_value; v++) {
+      update_hist[v] += lc.update_hist()[v];
+      removed_hist[v] += lc.removed_hist()[v];
+      live_hist[v] += live[v];
+    }
+  }
+  auto print_hist = [max_value](const char *name,
+                                const std::vector<unsigned long long> &h) {
+    printf("%s =", name);
+    for (unsigned v = 0; v <= max_value; v++) printf(" %u:%llu", v, h[v]);
+    printf("\n");
+  };
+  // Counter value left by each applied update.
+  print_hist("l2_line_counter_update_hist", update_hist);
+  // Value of each nonzero counter discarded on eviction/invalidation.
+  print_hist("l2_line_counter_evicted_hist", removed_hist);
+  // Value of each line counter still held at this point.
+  print_hist("l2_line_counter_live_hist", live_hist);
+
+  const unsigned long long local =
+      m_memory_stats->l2_line_counter_local_reads.sum().value();
+  const unsigned long long remote =
+      m_memory_stats->l2_line_counter_remote_reads.sum().value();
+  const unsigned long long applied =
+      m_memory_stats->l2_line_counter_applied.sum().value();
+  const unsigned long long stale =
+      m_memory_stats->l2_line_counter_stale.sum().value();
+  assert(applied + stale <= local + remote &&
+         "more line counter updates resolved than reads recorded");
+  unsigned long long live_entries = 0;
+  for (unsigned v = 1; v <= max_value; v++) live_entries += live_hist[v];
+  printf("l2_line_counter_in_flight = %llu\n",
+         local + remote - applied - stale);
+  printf("l2_line_counter_remote_read_fraction = %.4f\n",
+         local + remote ? (double)remote / (double)(local + remote) : 0.0);
+  printf("l2_line_counter_stale_fraction = %.4f\n",
+         applied + stale ? (double)stale / (double)(applied + stale) : 0.0);
+  printf("l2_line_counter_live_entries = %llu\n", live_entries);
+  printf("l2_line_counter_saturated_live_lines = %llu\n", live_hist[max_value]);
+  printf("l2_line_counter_saturated_evicted_lines = %llu\n",
+         removed_hist[max_value]);
 }
 
 const shader_core_config *gpgpu_sim::getShaderCoreConfig() {

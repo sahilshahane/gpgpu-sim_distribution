@@ -97,6 +97,30 @@ memory_stats_t::memory_stats_t(unsigned n_shader,
           "L2_dram_queue_full",
           "Number of cycles L2-to-DRAM queue was full per sub-partition",
           mem_config->m_n_mem_sub_partition, 0),
+      l2_line_counter_local_reads(
+          "l2_line_counter_local_reads",
+          "Home-chiplet reads counted by the L2 line counter",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_line_counter_remote_reads(
+          "l2_line_counter_remote_reads",
+          "Peer-chiplet reads counted by the L2 line counter at the home bank",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_line_counter_replica_reads(
+          "l2_line_counter_replica_reads",
+          "Local reads of peer-homed lines, not counted at this bank",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_line_counter_applied(
+          "l2_line_counter_applied",
+          "Counted reads applied to the line counter as their reply left",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_line_counter_stale(
+          "l2_line_counter_stale",
+          "Counted reads dropped because the line was evicted before the reply",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_line_counter_saturations(
+          "l2_line_counter_saturations",
+          "Line counter updates that reached the saturating maximum",
+          mem_config->m_n_mem_sub_partition, 0),
       dram_reads_per_mc("dram_reads_per_mc",
                         "DRAM read sectors per memory controller",
                         mem_config->m_n_mem, 0),

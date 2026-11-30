@@ -169,6 +169,21 @@ class memory_stats_t {
   Statistics::UInt64MultiUnitStatsCounter L2_dram_queue_full;
   void print_interchip_stats();
 
+  // AFM per-line L2 read counter (-l2_line_counter_enabled), per
+  // sub-partition. Value histograms live in each sub-partition's
+  // cache_line_counter; gpgpu_sim::print_l2_line_counter_stats() prints both.
+  // Reads counted at the line's home bank, by source.
+  Statistics::UInt64MultiUnitStatsCounter l2_line_counter_local_reads;
+  Statistics::UInt64MultiUnitStatsCounter l2_line_counter_remote_reads;
+  // Local reads of a peer-homed line (replica accesses), not counted here.
+  Statistics::UInt64MultiUnitStatsCounter l2_line_counter_replica_reads;
+  // Counted reads whose update was applied when the reply left the bank.
+  Statistics::UInt64MultiUnitStatsCounter l2_line_counter_applied;
+  // Counted reads dropped: the line was evicted/refilled before the reply.
+  Statistics::UInt64MultiUnitStatsCounter l2_line_counter_stale;
+  // Updates that took a counter to its maximum (migration trigger).
+  Statistics::UInt64MultiUnitStatsCounter l2_line_counter_saturations;
+
   // DRAM traffic per memory controller
   Statistics::UInt64MultiUnitStatsCounter dram_reads_per_mc;
   Statistics::UInt64MultiUnitStatsCounter dram_writes_per_mc;

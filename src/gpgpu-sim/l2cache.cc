@@ -1190,7 +1190,10 @@ bool memory_sub_partition::line_counter_read_delta(mem_fetch *mf,
     // The counter lives at the line's home bank. A local read of a line homed
     // on the peer chiplet is a replica access here; if it misses, it reaches
     // the home bank via the peer queue and is counted there as remote.
-    if (mf->get_dest_chiplet() != m_chiplet_id) return false;
+    if (mf->get_dest_chiplet() != m_chiplet_id) {
+      ++m_stats->l2_line_counter_replica_reads[m_id];
+      return false;
+    }
     *delta = m_config->l2_line_counter_local_read_delta;
   } else {
     assert(mf->get_dest_chiplet() == m_chiplet_id);
@@ -1214,6 +1217,11 @@ void memory_sub_partition::record_line_counter_read(mem_fetch *mf,
       m_L2cache->find_resident_line(mf->get_addr(), &alloc_time);
   assert(resident && "L2 accepted a read without its line being resident");
   (void)resident;
+  if (from_icnt) {
+    ++m_stats->l2_line_counter_local_reads[m_id];
+  } else {
+    ++m_stats->l2_line_counter_remote_reads[m_id];
+  }
   mf->set_line_counter_read(delta, alloc_time);
 }
 
@@ -1232,8 +1240,17 @@ void memory_sub_partition::apply_line_counter_read(mem_fetch *mf) {
   if (m_L2cache->find_resident_line(addr, &alloc_time) &&
       alloc_time == mf->get_line_counter_alloc_time()) {
     const l2_cache_config &l2cfg = m_config->m_L2_config;
-    m_line_counter.update(l2cfg.set_index(addr), l2cfg.tag(addr),
-                          mf->get_line_counter_delta());
+    const unsigned set_index = l2cfg.set_index(addr);
+    const new_addr_type tag = l2cfg.tag(addr);
+    const unsigned before = m_line_counter.get(set_index, tag);
+    const unsigned after =
+        m_line_counter.update(set_index, tag, mf->get_line_counter_delta());
+    ++m_stats->l2_line_counter_applied[m_id];
+    if (after == m_line_counter.max_value() && before < after) {
+      ++m_stats->l2_line_counter_saturations[m_id];
+    }
+  } else {
+    ++m_stats->l2_line_counter_stale[m_id];
   }
   mf->clear_line_counter_read();
 }

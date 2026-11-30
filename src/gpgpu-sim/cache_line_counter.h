@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <unordered_map>
+#include <vector>
 
 #include "../abstract_hardware_model.h"
 
@@ -23,6 +24,8 @@ class cache_line_counter {
     assert(max_value >= 1 && "saturating counter needs max_value >= 1");
     assert(max_value <= (unsigned)INT_MAX && "max_value must fit in int");
     m_max_value = max_value;
+    m_update_hist.assign(max_value + 1, 0);
+    m_removed_hist.assign(max_value + 1, 0);
   }
 
   // Add delta (may be negative), saturating at [0, max_value].
@@ -40,6 +43,8 @@ class cache_line_counter {
     if (v < 0) v = 0;
     if (v > (long long)m_max_value) v = m_max_value;
     assert(v >= 0 && v <= (long long)m_max_value);
+    assert(m_update_hist.size() == m_max_value + 1);
+    m_update_hist[v]++;
 
     if (v == 0) {
       if (it != m_counters.end()) m_counters.erase(it);
@@ -80,15 +85,20 @@ class cache_line_counter {
     return true;
   }
 
-  // Reset a line's counter to 0 (removes its entry).
+  // Reset a line's counter to 0 (removes its entry). The value it held is
+  // recorded in the removed histogram (e.g. the count lost on an eviction).
   void reset(unsigned set_index, new_addr_type tag) {
     auto it = m_counters.find(tag);
     if (it == m_counters.end()) return;
     check_entry(it->second, set_index);
+    record_removed(it->second.count);
     m_counters.erase(it);
   }
 
-  void clear() { m_counters.clear(); }
+  void clear() {
+    for (const auto &e : m_counters) record_removed(e.second.count);
+    m_counters.clear();
+  }
   std::size_t size() const { return m_counters.size(); }
   unsigned max_value() const { return m_max_value; }
 
@@ -100,7 +110,33 @@ class cache_line_counter {
               (unsigned long long)e.first, e.second.count);
   }
 
+  // Statistics. Index = counter value, size max_value() + 1.
+  // update_hist[v]: updates that left the counter at v.
+  // removed_hist[v]: entries removed by reset()/clear() while holding v
+  //   (v >= 1; an entry that decays to 0 in update() is not a removal).
+  // live_hist[v]: entries currently holding v (v >= 1).
+  const std::vector<unsigned long long> &update_hist() const {
+    return m_update_hist;
+  }
+  const std::vector<unsigned long long> &removed_hist() const {
+    return m_removed_hist;
+  }
+  std::vector<unsigned long long> live_hist() const {
+    std::vector<unsigned long long> h(m_max_value + 1, 0);
+    for (const auto &e : m_counters) {
+      assert(e.second.count >= 1 && e.second.count <= m_max_value);
+      h[e.second.count]++;
+    }
+    return h;
+  }
+
  private:
+  void record_removed(unsigned count) {
+    assert(count >= 1 && count <= m_max_value);
+    assert(m_removed_hist.size() == m_max_value + 1);
+    m_removed_hist[count]++;
+  }
+
   struct entry_t {
     unsigned count;      // invariant: 1 <= count <= m_max_value
     unsigned set_index;  // set this tag was first seen in
@@ -119,6 +155,8 @@ class cache_line_counter {
 
   unsigned m_max_value;
   std::unordered_map<new_addr_type, entry_t> m_counters;  // tag -> entry
+  std::vector<unsigned long long> m_update_hist;
+  std::vector<unsigned long long> m_removed_hist;
 };
 
 #endif

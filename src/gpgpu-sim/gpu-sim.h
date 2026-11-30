@@ -748,6 +748,11 @@ class gpgpu_sim : public gpgpu_t {
   void handle_lrc_reply(unsigned subpartition_id, mem_fetch *mf,
                         unsigned &parallel_reply_count);
 
+  // Print the AFM per-line L2 read counter stats (-l2_line_counter_enabled):
+  // per-sub-partition event counts plus value histograms summed over all
+  // sub-partitions.
+  void print_l2_line_counter_stats() const;
+
  protected:
   ///// data /////
   class simt_core_cluster **m_cluster;
