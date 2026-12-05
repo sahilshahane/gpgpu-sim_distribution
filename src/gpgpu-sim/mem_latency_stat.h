@@ -167,6 +167,7 @@ class memory_stats_t {
   Statistics::UInt64MultiUnitStatsCounter chiplet_write_fail;
   // Per-subpartition count of L2-to-DRAM queue full stalls
   Statistics::UInt64MultiUnitStatsCounter L2_dram_queue_full;
+  Statistics::UInt64MultiUnitStatsCounter l2_flush_writebacks;
   void print_interchip_stats();
 
   // AFM per-line L2 read counter (-l2_line_counter_enabled), per

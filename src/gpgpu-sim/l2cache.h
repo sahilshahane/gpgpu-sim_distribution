@@ -223,6 +223,18 @@ class l2_cache : public data_cache {
                                               evicted_block_info *dirty_info) {
     return m_tag_array->invalidate_line(addr, allow_dirty, dirty_info);
   }
+  // Room in the miss queue for one more request (writeback or miss)?
+  bool miss_queue_has_room() { return !miss_queue_full(0); }
+  // Queues a writeback built outside access() (an L2 flush) exactly as
+  // access() queues a dirty victim's: cycle() sends it to DRAM.
+  void queue_writeback(mem_fetch *wb, unsigned long long time) {
+    assert(wb->get_access_type() == L2_WRBK_ACC);
+    assert(wb->get_type() == WRITE_REQUEST);
+    assert(!wb->is_home_writeback());
+    assert(!miss_queue_full(0));
+    m_miss_queue.push_back(wb);
+    wb->set_status(m_miss_queue_status, time);
+  }
   // The newest writeback of block_addr waiting in the miss queue that is not
   // yet a home writeback, or nullptr. access() queues the writeback of a
   // dirty victim it evicts, so right after access() this finds it.
@@ -584,6 +596,9 @@ class memory_sub_partition {
   // queue so they do not block the requests behind them. Retried each cycle,
   // oldest first.
   std::deque<mem_fetch *> m_deferred_owner_invs;
+  // Writebacks of the dirty lines flushL2() invalidated, waiting for room in
+  // the L2 miss queue (from there they go to DRAM like eviction writebacks).
+  std::deque<mem_fetch *> m_flush_writebacks;
   bool owner_inv_deferred_for(new_addr_type block) const;
   // Set while cache_cycle() runs m_L2cache->access(): owned lines evicted by
   // that access (block address, dirty), for redirect_owned_writebacks_home().

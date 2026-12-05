@@ -97,6 +97,11 @@ memory_stats_t::memory_stats_t(unsigned n_shader,
           "L2_dram_queue_full",
           "Number of cycles L2-to-DRAM queue was full per sub-partition",
           mem_config->m_n_mem_sub_partition, 0),
+      l2_flush_writebacks(
+          "l2_flush_writebacks",
+          "Dirty lines an L2 flush wrote back to this bank's DRAM (owned "
+          "migrated lines go home: l2_migration_forced_writebacks)",
+          mem_config->m_n_mem_sub_partition, 0),
       l2_line_counter_local_reads(
           "l2_line_counter_local_reads",
           "Home-chiplet reads counted by the L2 line counter",

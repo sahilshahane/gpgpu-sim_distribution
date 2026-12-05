@@ -592,18 +592,20 @@ void tag_array::fill(unsigned index, unsigned time, mem_fetch *mf) {
   }
 }
 
-// TODO: we need write back the flushed data to the upper level
-void tag_array::flush() {
-  if (!is_used) return;
+unsigned tag_array::flush(std::vector<evicted_block_info> *dirty_lines) {
+  // A cache with an evict hook tracks its lines, so the dirty lines this
+  // drops must reach the hook's owner: it takes them from *dirty_lines.
+  assert(!m_evict_hook || dirty_lines);
+  if (!is_used) return 0;
 
+  unsigned n_dirty = 0;
   for (unsigned i = 0; i < m_config.get_num_lines(); i++)
     if (m_lines[i]->is_modified_line()) {
+      ++n_dirty;
+      // The caller writes the dirty data back; without dirty_lines it is
+      // dropped (a write-through cache, e.g. L1, holds no dirty lines).
+      if (dirty_lines) dirty_lines->push_back(dirty_data_of(m_lines[i]));
       // The whole line is invalidated below, so its counter entry goes too.
-      // flush() drops the dirty data (see the TODO above); the hook gets it.
-      if (m_evict_hook) {
-        const evicted_block_info dirty = dirty_data_of(m_lines[i]);
-        m_evict_hook(m_lines[i]->m_block_addr, &dirty);
-      }
       if (m_line_counter) {
         m_line_counter->reset(i / m_config.m_assoc, m_lines[i]->m_tag);
       }
@@ -612,8 +614,10 @@ void tag_array::flush() {
       }
     }
 
+  assert(!dirty_lines || dirty_lines->size() == n_dirty);
   m_dirty = 0;
   is_used = false;
+  return n_dirty;
 }
 
 void tag_array::invalidate() {

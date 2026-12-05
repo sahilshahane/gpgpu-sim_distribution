@@ -1301,6 +1301,7 @@ gpgpu_sim::gpgpu_sim(const gpgpu_sim_config &config, gpgpu_context *ctx)
   perf_counters.add_statistics_counter(m_memory_stats->chiplet_queue_full);
   perf_counters.add_statistics_counter(m_memory_stats->chiplet_write_fail);
   perf_counters.add_statistics_counter(m_memory_stats->L2_dram_queue_full);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_flush_writebacks);
 
   // Register AFM L2 line counter counters
   perf_counters.add_statistics_counter(
@@ -2539,11 +2540,12 @@ void gpgpu_sim::cycle() {
       if (all_threads_complete && !m_memory_config->m_L2_config.disabled()) {
         printf("Flushed L2 caches...\n");
         if (m_memory_config->m_L2_config.get_num_lines()) {
-          int dlc = 0;
-          for (unsigned i = 0; i < m_memory_config->m_n_mem; i++) {
-            dlc = m_memory_sub_partition[i]->flushL2();
-            assert(dlc == 0);  // TODO: need to model actual writes to DRAM here
-            printf("Dirty lines flushed from L2 %d is %d\n", i, dlc);
+          // Every L2 bank (sub-partition), not just one per memory channel.
+          // Each queues its dirty lines' writebacks to DRAM.
+          for (unsigned i = 0; i < m_memory_config->m_n_mem_sub_partition;
+               i++) {
+            const unsigned dlc = m_memory_sub_partition[i]->flushL2();
+            printf("Dirty lines flushed from L2 %u is %u\n", i, dlc);
           }
         }
       }

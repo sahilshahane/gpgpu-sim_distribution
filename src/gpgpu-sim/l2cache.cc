@@ -547,6 +547,8 @@ memory_sub_partition::~memory_sub_partition() {
   m_migration_msg_queue.clear();
   for (mem_fetch *msg : m_deferred_owner_invs) delete msg;
   m_deferred_owner_invs.clear();
+  for (mem_fetch *wb : m_flush_writebacks) delete wb;
+  m_flush_writebacks.clear();
   delete m_lrc;
   delete m_icnt_L2_queue;
   delete m_L2_dram_queue;
@@ -617,6 +619,13 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
       m_L2_icnt_queue->push(mf);
       m_dram_L2_queue->pop();
     }
+  }
+
+  // Flushed dirty lines enter the miss queue one per cycle, as it has room
+  if (!m_flush_writebacks.empty() && m_L2cache->miss_queue_has_room()) {
+    m_L2cache->queue_writeback(m_flush_writebacks.front(),
+                               m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);
+    m_flush_writebacks.pop_front();
   }
 
   // prior L2 misses inserted into m_L2_dram_queue here
@@ -981,10 +990,44 @@ void gpgpu_sim::print_dram_stats(FILE *fout) const {
 }
 
 unsigned memory_sub_partition::flushL2() {
-  if (!m_config->m_L2_config.disabled()) {
-    m_L2cache->flush();
+  if (m_config->m_L2_config.disabled()) return 0;
+  assert(!m_in_l2_access);
+  std::vector<evicted_block_info> dirty_lines;
+  const unsigned n_dirty = m_L2cache->flush(&dirty_lines);
+  assert(n_dirty == dirty_lines.size());
+  const unsigned long long cycle =
+      m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle;
+  for (const evicted_block_info &dirty : dirty_lines) {
+    const new_addr_type block = dirty.m_block_addr;
+    assert(block == m_config->m_L2_config.block_addr(block));
+    assert(dirty.m_modified_size > 0 && dirty.m_sector_mask.any());
+    if (m_config->l2_migration_enabled && m_owned_migrated.count(block)) {
+      // A migrated line this L2 owns: its data goes to home DRAM over the
+      // chiplet link, and home drops its directory entry.
+      on_l2_line_evicted(block, &dirty);
+      assert(!m_owned_migrated.count(block));
+      continue;
+    }
+    // Stores to a peer-homed line this L2 does not own go to its home
+    // (send_to_home()), so with migration on only home lines are dirty here.
+    // Without migration a store writes locally, and so does this writeback,
+    // like an eviction's (l2_cache::cycle()).
+    assert(!m_config->l2_migration_enabled ||
+           m_config->get_dest_chiplet(block) == m_chiplet_id);
+    // Same shape as the L2's own eviction writeback (data_cache).
+    mem_fetch *wb = m_mf_allocator->alloc(
+        block, L2_WRBK_ACC, active_mask_t(), dirty.m_byte_mask,
+        dirty.m_sector_mask, dirty.m_modified_size, true, cycle, -1, -1, -1,
+        NULL, 0);
+    // Like an eviction writeback, it goes to the DRAM behind this bank (an
+    // eviction's takes the evicting access's bank; the block address alone
+    // can decode elsewhere).
+    retarget_to_bank(wb, m_id);
+    assert(wb->get_sub_partition_id() == m_id);
+    m_flush_writebacks.push_back(wb);
+    ++m_stats->l2_flush_writebacks[m_id];
   }
-  return 0;  // TODO: write the flushed data to the main memory
+  return n_dirty;
 }
 
 unsigned memory_sub_partition::invalidateL2() {
@@ -1008,7 +1051,11 @@ unsigned memory_sub_partition::invalidateL2() {
   return 0;
 }
 
-bool memory_sub_partition::busy() const { return !m_request_tracker.empty(); }
+// Flushed dirty lines still on their way to DRAM keep the bank busy, so the
+// simulation does not end before their writes happen.
+bool memory_sub_partition::busy() const {
+  return !m_request_tracker.empty() || !m_flush_writebacks.empty();
+}
 
 std::vector<mem_fetch *>
 memory_sub_partition::breakdown_request_to_sector_requests(mem_fetch *mf) {

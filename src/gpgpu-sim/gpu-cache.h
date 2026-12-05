@@ -989,7 +989,10 @@ class tag_array {
   unsigned size() const { return m_config.get_num_lines(); }
   cache_block_t *get_block(unsigned idx) { return m_lines[idx]; }
 
-  void flush();       // flush all written entries
+  // Invalidates every dirty line; clean lines stay. Each dirty line's data
+  // goes into *dirty_lines when given, for the caller to write back (a cache
+  // with an evict hook must take them). Returns how many lines were dirty.
+  unsigned flush(std::vector<evicted_block_info> *dirty_lines = nullptr);
   void invalidate();  // invalidate all entries
   void new_window();
 
@@ -1017,12 +1020,12 @@ class tag_array {
                           unsigned long long *alloc_time) const;
 
   // Called with a line's block address whenever a resident line is evicted
-  // by an allocation, or invalidated by flush() or invalidate_line(), and
-  // with its dirty data if it held any (else nullptr). A write-back cache's
-  // access() queues the writeback of a dirty victim it evicts; an eviction by
-  // fill() (a forced tag update) or flush() writes nothing back. Not called by
-  // invalidate() (the owner of the hook resets its own state). An empty
-  // function (the default) disables it.
+  // by an allocation, or invalidated by invalidate_line(), and with its dirty
+  // data if it held any (else nullptr). A write-back cache's access() queues
+  // the writeback of a dirty victim it evicts; an eviction by fill() (a forced
+  // tag update) writes nothing back. Not called by flush() (it hands its
+  // dirty lines to its caller instead) or invalidate() (the owner of the hook
+  // resets its own state). An empty function (the default) disables it.
   typedef std::function<void(new_addr_type, const evicted_block_info *)>
       evict_hook_t;
   void set_evict_hook(evict_hook_t hook) { m_evict_hook = hook; }
@@ -1403,7 +1406,10 @@ class baseline_cache : public cache_t {
   /// Pop next ready access (does not include accesses that "HIT")
   mem_fetch *next_access() { return m_mshrs.next_access(); }
   // flash invalidate all entries in cache
-  void flush() { m_tag_array->flush(); }
+  // See tag_array::flush().
+  unsigned flush(std::vector<evicted_block_info> *dirty_lines = nullptr) {
+    return m_tag_array->flush(dirty_lines);
+  }
   void invalidate() { m_tag_array->invalidate(); }
   void print(FILE *fp, unsigned &accesses, unsigned &misses) const;
   void display_state(FILE *fp) const;
