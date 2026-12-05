@@ -1365,6 +1365,8 @@ gpgpu_sim::gpgpu_sim(const gpgpu_sim_config &config, gpgpu_context *ctx)
       m_memory_stats->l2_migration_write_forwards_dropped);
   perf_counters.add_statistics_counter(
       m_memory_stats->l2_migration_forced_writebacks);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_migration_memcpy_owner_fills);
 
   // DRAM traffic per memory controller
   perf_counters.add_statistics_counter(m_memory_stats->dram_reads_per_mc);
@@ -2627,6 +2629,32 @@ void shader_core_ctx::dump_warp_state(FILE *fout) const {
     m_warp[w]->print(fout);
 }
 
+unsigned gpgpu_sim::memcpy_migration_bank(new_addr_type addr,
+                                          unsigned decoded_bank) const {
+  assert(m_memory_config->l2_migration_enabled);
+  const unsigned per_chiplet = m_memory_config->m_n_sub_partition_per_chiplet;
+  assert(decoded_bank < m_memory_config->m_n_mem_sub_partition);
+  // Banks pair up across chiplets by their local index.
+  const unsigned local = decoded_bank % per_chiplet;
+  const unsigned home = m_memory_config->get_dest_chiplet(addr);
+  assert(home < m_memory_config->n_chiplet);
+  const unsigned home_bank = home * per_chiplet + local;
+  const new_addr_type block = m_memory_config->m_L2_config.block_addr(addr);
+  unsigned owner = 0;
+  if (m_memory_sub_partition[home_bank]->get_migration_dir().probe(block,
+                                                                   &owner)) {
+    assert(owner != home);
+    const unsigned owner_bank = owner * per_chiplet + local;
+    // The directory entry outlives the owner's copy until the owner's
+    // directory invalidation reaches home; then the line is home's again.
+    if (m_memory_sub_partition[owner_bank]->owns_migrated_line(addr)) {
+      ++m_memory_stats->l2_migration_memcpy_owner_fills[owner_bank];
+      return owner_bank;
+    }
+  }
+  return home_bank;
+}
+
 void gpgpu_sim::perf_memcpy_to_gpu(size_t dst_start_addr, size_t count) {
   if (m_memory_config->m_perf_sim_memcpy) {
     // if(!m_config.trace_driven_mode)    //in trace-driven mode, CUDA runtime
@@ -2641,11 +2669,17 @@ void gpgpu_sim::perf_memcpy_to_gpu(size_t dst_start_addr, size_t count) {
       mask.set(wr_addr % 128 / 32);
       unsigned tpc = 0;
       m_memory_config->m_address_mapping.addrdec_tlx(wr_addr, &raw_addr, tpc);
+      // tpc 0 folds every address onto chiplet 0's banks. With AFM migration
+      // a line lives at its home, or at its owner once it migrated, so the
+      // copied data goes there instead.
+      const unsigned sub_partition =
+          m_memory_config->l2_migration_enabled
+              ? memcpy_migration_bank(wr_addr, raw_addr.sub_partition)
+              : raw_addr.sub_partition;
       const unsigned partition_id =
-          raw_addr.sub_partition /
-          m_memory_config->m_n_sub_partition_per_memory_channel;
+          sub_partition / m_memory_config->m_n_sub_partition_per_memory_channel;
       m_memory_partition_unit[partition_id]->handle_memcpy_to_gpu(
-          wr_addr, raw_addr.sub_partition, mask);
+          wr_addr, sub_partition, mask);
     }
   }
 }
@@ -3006,6 +3040,7 @@ void gpgpu_sim::print_l2_migration_stats() const {
       &m_memory_stats->l2_migration_write_forwards_skipped,
       &m_memory_stats->l2_migration_write_forwards_dropped,
       &m_memory_stats->l2_migration_forced_writebacks,
+      &m_memory_stats->l2_migration_memcpy_owner_fills,
   };
   for (const auto *c : events) {
     printf("%s\n", c->to_string().c_str());

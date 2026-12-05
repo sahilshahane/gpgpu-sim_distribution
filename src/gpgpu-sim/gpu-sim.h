@@ -697,6 +697,11 @@ class gpgpu_sim : public gpgpu_t {
   void dump_pipeline(int mask, int s, int m) const;
 
   void perf_memcpy_to_gpu(size_t dst_start_addr, size_t count);
+  // With AFM migration: the L2 bank a memcpy tag update of addr goes to, the
+  // line's home bank or, once it migrated, its owner's (decoded_bank is the
+  // bank the address decodes to for tpc 0).
+  unsigned memcpy_migration_bank(new_addr_type addr,
+                                 unsigned decoded_bank) const;
 
   // The next three functions added to be used by the functional simulation
   // function

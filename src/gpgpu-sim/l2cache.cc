@@ -1538,8 +1538,9 @@ void memory_sub_partition::forward_write_to_peer_chiplet(mem_fetch *mf) {
 // The owner evicting the line sends a directory invalidation to home; home
 // evicting a directory entry sends an owner invalidation to the owner.
 // Write forwards (the baseline's store replication) never copy a home line
-// into the peer (unless -l2_migration_replicate_remote), and home ignores one
-// for a migrated line.
+// into the peer (unless -l2_migration_replicate_remote), home ignores one for
+// a migrated line, and a memcpy tag update goes to the line's home, or its
+// owner once it migrated (gpgpu_sim::memcpy_migration_bank()).
 //
 // Simplifications: only clean home lines with no pending fill migrate; the
 // migrated reply carries just the sectors that were read; a store or atomic
