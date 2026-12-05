@@ -1107,7 +1107,12 @@ mem_fetch *memory_sub_partition::pop() {
     if (saturated && m_config->l2_migration_enabled) try_migrate_line(mf);
   }
   m_request_tracker.erase(mf);
-  if (mf && mf->isatomic()) mf->do_atomic();
+  // A reply served on the other chiplet leaves two banks (the serving one,
+  // then the requester's); the atomic's functional update runs once, as the
+  // reply leaves for its SM.
+  if (mf && mf->isatomic() && mf->get_src_chiplet() == m_chiplet_id) {
+    mf->do_atomic();
+  }
   if (mf && (mf->get_access_type() == L2_WRBK_ACC ||
              mf->get_access_type() == L1_WRBK_ACC)) {
     delete mf;
@@ -1512,6 +1517,8 @@ void memory_sub_partition::forward_write_to_peer_chiplet(mem_fetch *mf) {
 //  - home's SMs: miss in home's L2, the directory forwards them to the
 //    owner, which writes its copy and acks, or, if it no longer owns the
 //    line, bounces them back (owner nack) to write home DRAM directly.
+// Atomics reach the L2 as reads and are routed like them, so they are
+// performed on the owner's copy (or at home DRAM when it is not there).
 // A dirty owned line the owner evicts, or drops on an owner invalidation, is
 // written back to home DRAM over the chiplet link (a home writeback), not to
 // the owner's DRAM.
@@ -1519,10 +1526,9 @@ void memory_sub_partition::forward_write_to_peer_chiplet(mem_fetch *mf) {
 // evicting a directory entry sends an owner invalidation to the owner.
 //
 // Simplifications: only clean home lines with no pending fill migrate; the
-// migrated reply carries just the sectors that were read; atomics are not
-// migration-aware yet (they take the baseline path); a store to a peer-homed
-// line this chiplet does not own still writes its own L2 (and its DRAM when
-// evicted), as in the baseline; a dirty owned line
+// migrated reply carries just the sectors that were read; a store or atomic
+// to a peer-homed line this chiplet does not own still writes its own L2
+// (and its DRAM when evicted), as in the baseline; a dirty owned line
 // a forced tag update or flush evicts loses its data; write forwards (the
 // baseline's store replication) still copy a store into the peer's L2.
 // ---------------------------------------------------------------------------
@@ -1580,9 +1586,9 @@ memory_sub_partition::route_migration_access(mem_fetch *mf, bool from_icnt) {
   assert(m_config->l2_migration_enabled);
   assert(!mf->is_migration_message());
   if (mf->is_home_writeback()) return accept_home_writeback(mf, from_icnt);
+  // An atomic reaches the L2 as a read (it reads, then dirties the line), so
+  // it follows the line like a read does.
   if (mf->get_type() == READ_REQUEST) {
-    // Atomics are not migration-aware yet: they take the baseline path.
-    if (mf->isatomic()) return MIGRATION_NOT_HANDLED;
     return route_migration_read(mf, from_icnt);
   }
   if (mf->get_type() == WRITE_REQUEST) {
@@ -1596,8 +1602,11 @@ memory_sub_partition::route_migration_access(mem_fetch *mf, bool from_icnt) {
 
 enum memory_sub_partition::migration_route
 memory_sub_partition::route_migration_read(mem_fetch *mf, bool from_icnt) {
+  // Atomics included: at the owner a hit performs the atomic on the owned
+  // copy (rd_hit_base() dirties it), and an atomic that fills it dirties the
+  // line too (the MSHR entry carries the atomic).
   assert(m_config->l2_migration_enabled);
-  assert(mf->get_type() == READ_REQUEST && !mf->isatomic());
+  assert(mf->get_type() == READ_REQUEST);
   const unsigned long long now =
       m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle;
 
@@ -1651,6 +1660,7 @@ memory_sub_partition::route_migration_read(mem_fetch *mf, bool from_icnt) {
   mf->set_status(IN_PARTITION_L2_TO_CHIPLET_REQUEST_QUEUE, now);
   m_chiplet_icnt.to_peer_request()->push(mf);
   ++m_stats->l2_migration_home_forwards[m_id];
+  if (mf->isatomic()) ++m_stats->l2_migration_atomic_forwards[m_id];
   return MIGRATION_CONSUMED;
 }
 
@@ -1876,8 +1886,9 @@ void memory_sub_partition::try_migrate_line(mem_fetch *mf) {
   const new_addr_type block = m_config->m_L2_config.block_addr(addr);
 
   if (m_migration_dir.contains(block)) {
-    // The line already migrated and a store or atomic (not migration-aware
-    // yet) brought a copy back home; leave both copies as they are.
+    // The line already migrated and a copy is back home (an access that
+    // passed home's directory check before the migration, e.g. one waiting
+    // on a fill); leave both copies as they are.
     ++m_stats->l2_migration_skipped_dirty[m_id];
     return;
   }

@@ -195,8 +195,8 @@ class mem_fetch {
     m_migrated_reply = true;
   }
   bool is_migrated_reply() const { return m_migrated_reply; }
-  // Home-chiplet read or store the home directory sent on to the line's
-  // owner.
+  // Home-chiplet read (atomics included) or store the home directory sent on
+  // to the line's owner.
   void set_dir_forwarded() {
     assert((m_type == READ_REQUEST || m_type == WRITE_REQUEST) &&
            !m_dir_forwarded);
