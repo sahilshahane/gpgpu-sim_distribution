@@ -336,6 +336,15 @@ class memory_config {
              "-l2_migration_dir_entries must be a multiple of "
              "-l2_migration_dir_assoc");
     }
+    if (l2_replication_enabled) {
+      // Replicas are of migrated lines, tracked in the migration directory.
+      assert(l2_migration_enabled &&
+             "-l2_replication_enabled needs -l2_migration_enabled");
+      assert(l2_replication_threshold >= 1 &&
+             "-l2_replication_threshold must be >= 1");
+      assert(l2_replication_window >= 1 &&
+             "-l2_replication_window must be >= 1");
+    }
 
     m_valid = true;
 
@@ -394,6 +403,19 @@ class memory_config {
   // Keep (replicate) a peer-homed line in the requester's L2 after a remote
   // read that did not migrate it. AFM (Sec. III-D case 1) does not.
   bool l2_migration_replicate_remote;
+  // Read-only replica of a migrated line at its home (see
+  // memory_sub_partition): made after threshold home reads are forwarded to the
+  // owner within window cycles; not made again for cooldown cycles after one is
+  // dropped.
+  bool l2_replication_enabled;
+  unsigned l2_replication_threshold;
+  unsigned l2_replication_window;
+  unsigned l2_replication_cooldown;
+  // Cross-chiplet consistency checks of replication (slow; for testing).
+  bool l2_replication_check;
+  // Testing only: every this many cycles each home bank drops one replica
+  // (0: never), to exercise the owner learning its replica is gone.
+  unsigned l2_replication_test_drop_period;
 
   // Per-line read counter at the home L2 bank (see cache_line_counter.h)
   bool l2_line_counter_enabled;
@@ -785,6 +807,13 @@ class gpgpu_sim : public gpgpu_t {
   void print_l2_line_counter_stats() const;
   // Print the AFM migration stats (-l2_migration_enabled).
   void print_l2_migration_stats() const;
+
+ public:
+  // L2 bank (sub-partition) id, for cross-bank consistency checks.
+  const memory_sub_partition *get_sub_partition(unsigned id) const {
+    assert(id < m_memory_sub_partition.size());
+    return m_memory_sub_partition[id];
+  }
 
  protected:
   ///// data /////

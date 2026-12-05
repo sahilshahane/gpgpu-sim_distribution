@@ -254,6 +254,40 @@ memory_stats_t::memory_stats_t(unsigned n_shader,
           "Atomics to a peer-homed line this L2 does not own, sent to the "
           "line's home instead of performed locally",
           mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_requests(
+          "l2_replica_requests",
+          "Home reads forwarded to the owner asking for a replica at home",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replications("l2_replications",
+                      "Replicas of a migrated line installed at its home",
+                      mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_hits("l2_replica_hits",
+                      "Home-chiplet reads served by the replica at home",
+                      mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_writes_parked(
+          "l2_replica_writes_parked",
+          "Owner writes held until home acked the replica update",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_updates(
+          "l2_replica_updates",
+          "Replica updates (write data or atomic drop) the owner sent home",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_absent_acks(
+          "l2_replica_absent_acks",
+          "Replica acks telling the owner home holds no replica",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_stale_acks(
+          "l2_replica_stale_acks",
+          "Absent acks the owner ignored: it served a newer replica request",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_cancels(
+          "l2_replica_cancels",
+          "Pending replicas cancelled by a write before they were installed",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_drops("l2_replica_drops",
+                       "Replicas dropped at home (evicted, atomic, or a write "
+                       "racing a fill)",
+                       mem_config->m_n_mem_sub_partition, 0),
       dram_reads_per_mc("dram_reads_per_mc",
                         "DRAM read sectors per memory controller",
                         mem_config->m_n_mem, 0),

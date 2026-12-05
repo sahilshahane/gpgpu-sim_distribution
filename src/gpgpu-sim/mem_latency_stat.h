@@ -218,6 +218,16 @@ class memory_stats_t {
   Statistics::UInt64MultiUnitStatsCounter l2_migration_memcpy_owner_fills;
   Statistics::UInt64MultiUnitStatsCounter l2_migration_stores_sent_home;
   Statistics::UInt64MultiUnitStatsCounter l2_migration_atomics_sent_home;
+  // Read-only replicas of migrated lines at home (-l2_replication_enabled)
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_requests;
+  Statistics::UInt64MultiUnitStatsCounter l2_replications;
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_hits;
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_writes_parked;
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_updates;
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_absent_acks;
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_stale_acks;
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_cancels;
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_drops;
 
   // DRAM traffic per memory controller
   Statistics::UInt64MultiUnitStatsCounter dram_reads_per_mc;

@@ -39,6 +39,7 @@
 #include <map>
 #include <queue>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include "../abstract_hardware_model.h"
 #include "cache_line_counter.h"
@@ -248,6 +249,11 @@ class l2_cache : public data_cache {
       }
     }
     return nullptr;
+  }
+  // See tag_array::fill_clean().
+  bool fill_clean(new_addr_type addr, unsigned long long time,
+                  mem_access_sector_mask_t mask) {
+    return m_tag_array->fill_clean(addr, (unsigned)time, mask);
   }
   bool is_line_busy(new_addr_type addr) const {
     return m_tag_array->is_line_busy(addr);
@@ -462,6 +468,15 @@ class memory_sub_partition {
   std::size_t n_owned_migrated_lines() const { return m_owned_migrated.size(); }
   // True if this L2 holds the line of addr as its migrated owner.
   bool owns_migrated_line(new_addr_type addr) const;
+  // At home (-l2_replication_enabled): drops the replica of block, if any.
+  void drop_replica_of(new_addr_type block);
+  // At the owner: whether this L2 updates home before writing block.
+  bool believes_replicated(new_addr_type block) const {
+    return m_owned_replicated.count(block) > 0;
+  }
+  // -l2_replication_check: cross-chiplet invariants of the replicas homed
+  // here, against the owner's bank.
+  void check_replication_invariants() const;
 
  private:
   // data
@@ -558,6 +573,33 @@ class memory_sub_partition {
   // owned, or drops a non-migrated remote line (no replication).
   void after_remote_fill(new_addr_type addr, mem_access_sector_mask_t mask,
                          bool migrated);
+
+  // ---- Read-only replicas at home (-l2_replication_enabled) ----
+  // At home, as a read from home's SMs is forwarded to the owner: counts it
+  // towards replicating the line, and flags it to bring a replica back once
+  // the line qualifies.
+  void count_forward_for_replica(mem_fetch *mf, unsigned long long now);
+  // At home, as a forwarded read's reply (or nack) comes back: installs its
+  // sectors in the replica if the replica is still wanted.
+  void on_replica_fill_reply(mem_fetch *mf, bool nacked);
+  // At the owner: true if a write (store or atomic) to an owned line must
+  // wait for home to ack a replica update first.
+  bool replica_write_must_wait(mem_fetch *mf) const;
+  // At the owner: holds the write until home acks; the first write held for
+  // a line sends the update.
+  void park_replica_write(mem_fetch *mf, bool from_icnt);
+  mem_fetch *new_replica_update(const mem_fetch *write);
+  // At home: applies a replica update, and acks it.
+  void apply_replica_update(mem_fetch *msg);
+  // At the owner: releases the write the ack is for.
+  void apply_replica_ack(mem_fetch *msg);
+  // At home: drops the replica of the directory entry e (block).
+  void drop_replica(migration_directory::entry_t *e, new_addr_type block);
+  // At the owner: forgets block's replica state as its ownership ends.
+  void forget_owned_replica(new_addr_type block);
+  // -l2_replication_check: the owner is about to perform write mf on an
+  // owned line; home must not hold a replica its update did not reach.
+  void check_owner_write(const mem_fetch *mf) const;
   // Builds a data-less migration control message for block_addr's bank on
   // dest_chiplet.
   mem_fetch *new_migration_message(enum mf_type type, new_addr_type block_addr,
@@ -604,6 +646,28 @@ class memory_sub_partition {
   // that access (block address, dirty), for redirect_owned_writebacks_home().
   bool m_in_l2_access;
   std::vector<std::pair<new_addr_type, bool>> m_owned_evicted_in_access;
+  // Replication, owner side. m_owned_replicated: owned lines this L2 believes
+  // home holds a replica of (an ack saying otherwise clears it).
+  // m_replica_pending: per line, writes held for a replica ack, oldest first;
+  // the oldest one's update is in flight (a line has a queue only while an
+  // update is in flight). m_replica_replay: released writes, re-entering the
+  // L2 input ahead of new requests, in order.
+  struct replica_write_t {
+    mem_fetch *mf;
+    bool from_icnt;
+  };
+  std::unordered_set<new_addr_type> m_owned_replicated;
+  // An ack saying home has no replica may have been sent before home asked
+  // for a new one this owner since served: m_replica_serve_stamp is the
+  // sequence number of the last replica request served per line,
+  // m_replica_update_stamp its value when the line's update in flight was
+  // sent. The flag is cleared only if no request was served in between.
+  unsigned long long m_replica_serve_seq;
+  std::unordered_map<new_addr_type, unsigned long long> m_replica_serve_stamp;
+  std::unordered_map<new_addr_type, unsigned long long> m_replica_update_stamp;
+  std::unordered_map<new_addr_type, std::deque<replica_write_t>>
+      m_replica_pending;
+  std::deque<replica_write_t> m_replica_replay;
 };
 
 class L2interface : public mem_fetch_interface {

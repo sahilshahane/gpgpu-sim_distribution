@@ -458,6 +458,7 @@ memory_sub_partition::memory_sub_partition(
   m_config = config;
   m_line_counter = cache_line_counter(config->l2_line_counter_max);
   m_in_l2_access = false;
+  m_replica_serve_seq = 0;
   m_stats = stats;
   m_gpu = gpu;
   m_memcpy_cycle_offset = 0;
@@ -559,6 +560,21 @@ memory_sub_partition::~memory_sub_partition() {
 }
 
 void memory_sub_partition::cache_cycle(unsigned cycle) {
+  if (m_config->l2_replication_check && cycle % 1024 == 0) {
+    check_replication_invariants();
+  }
+  if (m_config->l2_replication_test_drop_period &&
+      cycle % m_config->l2_replication_test_drop_period == 0) {
+    // Testing only: drop the first present replica found.
+    assert(m_config->l2_replication_enabled);
+    for (const migration_directory::entry_t &c :
+         m_migration_dir.all_entries()) {
+      if (c.valid && c.replica == migration_directory::REPLICA_PRESENT) {
+        drop_replica(m_migration_dir.entry(c.block_addr), c.block_addr);
+        break;
+      }
+    }
+  }
   // L2 fill responses
   if (!m_config->m_L2_config.disabled()) {
     if (m_L2cache->access_ready() && !m_L2_icnt_queue->full()) {
@@ -665,8 +681,15 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
   // Alternate priority each call to balance latency
   bool prioritize_chiplet = (cycle % 2 == 0);
   bool from_icnt = false;
+  // Writes released by a replica ack go first, in order, so nothing newer
+  // to their line overtakes them.
+  const bool replay = !m_replica_replay.empty();
 
-  if (prioritize_chiplet) {
+  if (replay) {
+    assert(m_config->l2_replication_enabled);
+    mf = m_replica_replay.front().mf;
+    from_icnt = m_replica_replay.front().from_icnt;
+  } else if (prioritize_chiplet) {
     mf = get_chiplet_req();
     if (!mf && !m_icnt_L2_queue->empty()) {
       mf = m_icnt_L2_queue->top();
@@ -680,9 +703,21 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
     if (!mf) mf = get_chiplet_req();
   }
 
+  // Takes mf off the input it came from.
+  auto pop_input = [&]() {
+    if (replay) {
+      m_replica_replay.pop_front();
+    } else if (from_icnt) {
+      m_icnt_L2_queue->pop();
+    } else {
+      m_chiplet_icnt.from_peer_request()->pop();
+    }
+  };
+
   enum migration_route route = MIGRATION_NOT_HANDLED;
   if (mf) {
     if (mf->is_migration_message()) {
+      assert(!replay);
       assert(m_config->l2_migration_enabled);
       assert(!from_icnt && "migration message from this chiplet's SMs");
       // An owner invalidation that cannot apply yet must not wait at the
@@ -702,19 +737,20 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
         ++m_stats->l2_migration_owner_invs_deferred[m_id];
       }
       m_chiplet_icnt.from_peer_request()->pop();
+    } else if (m_config->l2_replication_enabled && !replay &&
+               replica_write_must_wait(mf)) {
+      // A write to an owned line home holds a replica of: it waits for home
+      // to take the update (released writes come back through replay).
+      park_replica_write(mf, from_icnt);
+      pop_input();
     } else if (m_config->l2_migration_enabled &&
                (route = route_migration_access(mf, from_icnt)) !=
                    MIGRATION_NOT_HANDLED) {
-      if (route == MIGRATION_CONSUMED) {
-        if (from_icnt) {
-          m_icnt_L2_queue->pop();
-        } else {
-          m_chiplet_icnt.from_peer_request()->pop();
-        }
-      }
+      if (route == MIGRATION_CONSUMED) pop_input();
       // else MIGRATION_STALL: retry next cycle
     } else if (mf->get_type() == WRITE_FORWARD) {
       // pseudo-coherence update from other chiplet, directly update L2 tag.
+      assert(!replay);
       assert(mf->is_write());
       assert(from_icnt == false);  // can only come from chiplet
       new_addr_type addr = mf->get_addr();
@@ -775,6 +811,12 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
         // counter update, applied when its reply actually leaves the bank in
         // pop(): right away for a hit, after the fill for a miss.
         if (status != RESERVATION_FAIL) record_line_counter_read(mf, from_icnt);
+        if (m_config->l2_replication_check && status != RESERVATION_FAIL &&
+            (mf->is_write() || mf->isatomic()) &&
+            mf->get_dest_chiplet() != m_chiplet_id &&
+            owns_migrated_line(mf->get_addr())) {
+          check_owner_write(mf);
+        }
 
         // route_migration_read() only lets a dir-forwarded read through at
         // the owner when it hits, and nothing changed the L2 since.
@@ -847,24 +889,14 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
           assert(!read_sent);
           // L2 cache lock-up: will try again next cycle
         }
-        if (accepted) {
-          if (from_icnt) {
-            m_icnt_L2_queue->pop();
-          } else {
-            m_chiplet_icnt.from_peer_request()->pop();
-          }
-        }
+        if (accepted) pop_input();
       }
     } else if (!m_L2_dram_queue->full()) {
       // L2 is disabled or non-texture access to texture-only L2
       mf->set_status(IN_PARTITION_L2_TO_DRAM_QUEUE,
                      m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);
       m_L2_dram_queue->push(mf);
-      if (from_icnt) {
-        m_icnt_L2_queue->pop();
-      } else {
-        m_chiplet_icnt.from_peer_request()->pop();
-      }
+      pop_input();
     }
   }
 
@@ -1047,6 +1079,11 @@ unsigned memory_sub_partition::invalidateL2() {
     m_deferred_owner_invs.clear();
     assert(!m_in_l2_access);
     assert(m_owned_evicted_in_access.empty());
+    // Held writes are requests in flight: the L2 is only invalidated idle.
+    assert(m_replica_pending.empty() && m_replica_replay.empty());
+    m_owned_replicated.clear();
+    m_replica_serve_stamp.clear();
+    m_replica_update_stamp.clear();
   }
   return 0;
 }
@@ -1054,7 +1091,8 @@ unsigned memory_sub_partition::invalidateL2() {
 // Flushed dirty lines still on their way to DRAM keep the bank busy, so the
 // simulation does not end before their writes happen.
 bool memory_sub_partition::busy() const {
-  return !m_request_tracker.empty() || !m_flush_writebacks.empty();
+  return !m_request_tracker.empty() || !m_flush_writebacks.empty() ||
+         !m_replica_pending.empty() || !m_replica_replay.empty();
 }
 
 std::vector<mem_fetch *>
@@ -1542,6 +1580,17 @@ bool memory_sub_partition::handle_chiplet_reply() {
            mf->get_dest_chiplet() == m_chiplet_id);
     if (m_L2_dram_queue->full()) return false;
     m_chiplet_icnt.from_peer_reply()->pop();
+    if (m_config->l2_replication_enabled) {
+      const new_addr_type block =
+          m_config->m_L2_config.block_addr(mf->get_addr());
+      if (mf->get_type() == WRITE_REQUEST || mf->isatomic()) {
+        // Home DRAM takes the write, so a replica would be stale.
+        migration_directory::entry_t *e = m_migration_dir.entry(block);
+        if (e) drop_replica(e, block);
+      } else if (mf->is_replica_fill()) {
+        on_replica_fill_reply(mf, true);
+      }
+    }
     retarget_to_bank(mf, m_id);
     mf->set_home_bypass();
     mf->set_status(IN_PARTITION_L2_TO_DRAM_QUEUE,
@@ -1572,6 +1621,7 @@ bool memory_sub_partition::handle_chiplet_reply() {
     retarget_to_bank(mf, m_id);
     assert(!m_L2cache->waiting_for_fill(mf));
   }
+  if (mf->is_replica_fill()) on_replica_fill_reply(mf, false);
   m_request_tracker.erase(mf);
   m_chiplet_icnt.from_peer_reply()->pop();
   m_dram_L2_queue->push(mf);
@@ -1740,7 +1790,22 @@ memory_sub_partition::route_migration_read(mem_fetch *mf, bool from_icnt) {
     assert(!from_icnt);
     assert(mf->get_dest_chiplet() != m_chiplet_id);
     assert(mf->get_src_chiplet() == mf->get_dest_chiplet());
-    if (m_L2cache->probe_status(mf) == HIT) return MIGRATION_NOT_HANDLED;
+    // A replica must come from the line's owned copy: anything else this L2
+    // holds of it may be older than what the owner wrote back home.
+    const bool owned = owns_migrated_line(mf->get_addr());
+    if (m_L2cache->probe_status(mf) == HIT &&
+        (!mf->is_replica_fill() || owned)) {
+      if (mf->is_replica_fill()) {
+        // Home asks for a replica: from now on this owner updates home
+        // before each write to the line (the reply carries the data as of
+        // now).
+        const new_addr_type block =
+            m_config->m_L2_config.block_addr(mf->get_addr());
+        m_owned_replicated.insert(block);
+        m_replica_serve_stamp[block] = ++m_replica_serve_seq;
+      }
+      return MIGRATION_NOT_HANDLED;
+    }
     if (m_chiplet_icnt.to_peer_reply()->full()) return MIGRATION_STALL;
     mf->set_owner_nack();
     m_chiplet_icnt.to_peer_reply()->push(mf);
@@ -1760,9 +1825,18 @@ memory_sub_partition::route_migration_read(mem_fetch *mf, bool from_icnt) {
   }
 
   // At the home bank, only an L2 miss consults the directory (Fig. 7 case 2).
+  // With replication a hit may be on home's replica, which serves reads but
+  // never an atomic: the owner stays the line's only writer.
   const enum cache_request_status probe = m_L2cache->probe_status(mf);
-  if (probe != MISS && probe != SECTOR_MISS) return MIGRATION_NOT_HANDLED;
   const new_addr_type block = m_config->m_L2_config.block_addr(mf->get_addr());
+  const bool tracked =
+      m_config->l2_replication_enabled && m_migration_dir.contains(block);
+  if (probe != MISS && probe != SECTOR_MISS && !(tracked && mf->isatomic())) {
+    if (tracked && probe == HIT && from_icnt) {
+      ++m_stats->l2_replica_hits[m_id];
+    }
+    return MIGRATION_NOT_HANDLED;
+  }
   unsigned owner = 0;
   if (!m_migration_dir.probe(block, &owner)) return MIGRATION_NOT_HANDLED;
   assert(owner != m_chiplet_id && "a line cannot migrate to its own home");
@@ -1775,6 +1849,10 @@ memory_sub_partition::route_migration_read(mem_fetch *mf, bool from_icnt) {
     assert(mf->get_sub_partition_id() == m_id);
     if (m_L2_dram_queue->full()) return MIGRATION_STALL;
     m_migration_dir.lookup(block, &owner, now);
+    // An atomic changes home DRAM, so a replica would be stale.
+    if (m_config->l2_replication_enabled && mf->isatomic()) {
+      drop_replica(m_migration_dir.entry(block), block);
+    }
     mf->set_home_bypass();
     mf->set_status(IN_PARTITION_L2_TO_DRAM_QUEUE, now);
     m_L2_dram_queue->push(mf);
@@ -1789,6 +1867,9 @@ memory_sub_partition::route_migration_read(mem_fetch *mf, bool from_icnt) {
   if (m_chiplet_icnt.to_peer_request()->full()) return MIGRATION_STALL;
   m_migration_dir.lookup(block, &owner, now);
   mf->set_dir_forwarded();
+  if (m_config->l2_replication_enabled && !mf->isatomic()) {
+    count_forward_for_replica(mf, now);
+  }
   retarget_to_bank(mf, bank_on_chiplet(owner));
   mf->set_status(IN_PARTITION_L2_TO_CHIPLET_REQUEST_QUEUE, now);
   m_chiplet_icnt.to_peer_request()->push(mf);
@@ -1851,8 +1932,14 @@ memory_sub_partition::route_migration_write(mem_fetch *mf, bool from_icnt) {
              : (mf->is_sent_home() && mf->get_src_chiplet() != m_chiplet_id));
 
   // At the home bank, only an L2 miss consults the directory, as for reads.
+  // With replication a hit may be on home's replica, which never takes a
+  // store: the owner stays the line's only writer.
   const enum cache_request_status probe = m_L2cache->probe_status(mf);
-  if (probe != MISS && probe != SECTOR_MISS) return MIGRATION_NOT_HANDLED;
+  const bool tracked =
+      m_config->l2_replication_enabled && m_migration_dir.contains(block);
+  if (probe != MISS && probe != SECTOR_MISS && !tracked) {
+    return MIGRATION_NOT_HANDLED;
+  }
   unsigned owner = 0;
   if (!m_migration_dir.probe(block, &owner)) return MIGRATION_NOT_HANDLED;
   assert(owner != m_chiplet_id && "a line cannot migrate to its own home");
@@ -1865,6 +1952,10 @@ memory_sub_partition::route_migration_write(mem_fetch *mf, bool from_icnt) {
     assert(mf->get_sub_partition_id() == m_id);
     if (m_L2_dram_queue->full()) return MIGRATION_STALL;
     m_migration_dir.lookup(block, &owner, now);
+    // Home DRAM takes the store, so a replica would be stale.
+    if (m_config->l2_replication_enabled) {
+      drop_replica(m_migration_dir.entry(block), block);
+    }
     mf->set_home_bypass();
     mf->set_status(IN_PARTITION_L2_TO_DRAM_QUEUE, now);
     m_L2_dram_queue->push(mf);
@@ -1999,6 +2090,15 @@ bool memory_sub_partition::apply_migration_message(mem_fetch *mf) {
   const new_addr_type block = mf->get_addr();
   assert(block == m_config->m_L2_config.block_addr(block));
 
+  if (mf->get_type() == MIGRATION_REPLICA_UPDATE) {
+    apply_replica_update(mf);
+    return true;
+  }
+  if (mf->get_type() == MIGRATION_REPLICA_ACK) {
+    apply_replica_ack(mf);
+    return true;
+  }
+
   if (mf->get_type() == MIGRATION_DIR_INV) {
     // Sec. III-B (1): the owner evicted the line, so home drops the entry.
     // The entry may already be gone (evicted on a conflict, or cleared).
@@ -2030,6 +2130,7 @@ bool memory_sub_partition::apply_migration_message(mem_fetch *mf) {
   if (was_owned && m_chiplet_icnt.to_peer_request()->full()) return false;
 
   m_owned_migrated.erase(block);
+  forget_owned_replica(block);
   evicted_block_info dirty;
   const enum line_invalidate_result r =
       m_L2cache->invalidate_line(block, was_owned, &dirty);
@@ -2114,6 +2215,16 @@ void memory_sub_partition::try_migrate_line(mem_fetch *mf) {
                              &victim)) {
     assert(victim.valid && victim.owner != m_chiplet_id);
     assert(victim.block_addr != block);
+    if (victim.replica == migration_directory::REPLICA_PRESENT) {
+      // The owner keeps writing until the owner invalidation lands, without
+      // updating a replica home no longer tracks: drop it now.
+      const enum line_invalidate_result r =
+          m_L2cache->invalidate_line(victim.block_addr, false, nullptr);
+      assert(r == LINE_INVALIDATED &&
+             "a present replica is resident, clean and never busy");
+      (void)r;
+      ++m_stats->l2_replica_drops[m_id];
+    }
     assert(!m_chiplet_icnt.to_peer_request()->full());
     m_chiplet_icnt.to_peer_request()->push(new_migration_message(
         MIGRATION_OWNER_INV, victim.block_addr, victim.owner));
@@ -2127,6 +2238,22 @@ void memory_sub_partition::on_l2_line_evicted(new_addr_type block_addr,
                                               const evicted_block_info *dirty) {
   assert(m_config->l2_migration_enabled);
   assert(!dirty || dirty->m_block_addr == block_addr);
+  if (m_config->l2_replication_enabled &&
+      m_config->get_dest_chiplet(block_addr) == m_chiplet_id) {
+    // A line homed here: if it was a migrated line's replica, the owner
+    // learns it is gone from its next update's ack.
+    migration_directory::entry_t *e = m_migration_dir.entry(block_addr);
+    if (e && e->replica == migration_directory::REPLICA_PRESENT) {
+      assert(!dirty && "a replica is never written at home");
+      e->replica = migration_directory::REPLICA_NONE;
+      e->replica_cooldown_until = m_gpu->gpu_sim_cycle +
+                                  m_gpu->gpu_tot_sim_cycle +
+                                  m_config->l2_replication_cooldown;
+      ++m_stats->l2_replica_drops[m_id];
+    }
+    return;
+  }
+  forget_owned_replica(block_addr);
   // Only lines this L2 owns as a migration target need telling home.
   if (m_owned_migrated.erase(block_addr) == 0) return;
   const unsigned home = m_config->get_dest_chiplet(block_addr);
@@ -2171,4 +2298,315 @@ void memory_sub_partition::after_remote_fill(new_addr_type addr,
   for (unsigned i = 0; i < dropped; i++) {
     ++m_stats->l2_migration_remote_drops[m_id];
   }
+}
+
+// ---------------------------------------------------------------------------
+// Read-only replicas of migrated lines at home (-l2_replication_enabled).
+//
+// Migration moves a line to the chiplet that reads it most, but home's SMs
+// may keep reading it too, and each of those reads crosses the link to the
+// owner. Once threshold of them are forwarded within window cycles, home asks
+// the owner for a replica: the next forwarded read is flagged, and its reply
+// is also installed (clean) in home's L2. Home's SMs then read the replica.
+//
+// The owner stays the line's only writer. Stores and atomics from home's SMs
+// still go to the owner (home never writes its replica). Before writing a
+// line it knows is replicated, the owner holds the write, sends its data to
+// home (REPLICA_UPDATE) and waits for the ack; home updates its replica and
+// acks, so the replica is never older than the owner's copy. An atomic's
+// result only exists once it runs, so its update tells home to drop the
+// replica instead. Writes held for a line wait in order and are released one
+// per ack; an ack saying home has no replica (evicted, dropped, cancelled)
+// clears the owner's flag and releases the rest.
+//
+// A write racing a replica fill must not leave stale data at home: an update
+// that finds the replica pending cancels it, and one that finds fills still
+// in flight for a present replica drops it. Writes home sends to DRAM (owner
+// nacks, the owner's sent-home stores and atomics) drop the replica too. A
+// dropped replica is not made again for cooldown cycles.
+// ---------------------------------------------------------------------------
+
+void memory_sub_partition::count_forward_for_replica(mem_fetch *mf,
+                                                     unsigned long long now) {
+  assert(m_config->l2_replication_enabled);
+  assert(mf->is_dir_forwarded() && !mf->isatomic());
+  const new_addr_type block = m_config->m_L2_config.block_addr(mf->get_addr());
+  assert(m_config->get_dest_chiplet(block) == m_chiplet_id);
+  migration_directory::entry_t *e = m_migration_dir.entry(block);
+  assert(e && "forwarded a read of a line without a directory entry");
+  if (now - e->window_start > m_config->l2_replication_window) {
+    e->window_start = now;
+    e->fwd_reads = 0;
+  }
+  ++e->fwd_reads;
+  bool want = false;
+  if (e->replica != migration_directory::REPLICA_NONE) {
+    // Pending or present: this sector is missing from it, bring it too.
+    want = true;
+  } else if (e->fwd_reads >= m_config->l2_replication_threshold &&
+             now >= e->replica_cooldown_until &&
+             e->replica_fills_inflight == 0) {
+    // (No fill of an earlier, cancelled replica may still be in flight: it
+    // would carry data from before the write that cancelled it.)
+    e->replica = migration_directory::REPLICA_PENDING;
+    want = true;
+  }
+  if (want) {
+    mf->set_replica_fill(e->id);
+    ++e->replica_fills_inflight;
+    ++m_stats->l2_replica_requests[m_id];
+  }
+}
+
+void memory_sub_partition::on_replica_fill_reply(mem_fetch *mf, bool nacked) {
+  assert(m_config->l2_replication_enabled);
+  assert(mf->is_replica_fill() && mf->is_dir_forwarded());
+  const new_addr_type block = m_config->m_L2_config.block_addr(mf->get_addr());
+  assert(m_config->get_dest_chiplet(block) == m_chiplet_id);
+  migration_directory::entry_t *e = m_migration_dir.entry(block);
+  // The entry went away (owner eviction, directory conflict) or was made
+  // anew since: this fill belongs to no replica.
+  if (!e || e->id != mf->replica_entry_id()) return;
+  assert(e->replica_fills_inflight > 0);
+  --e->replica_fills_inflight;
+  const unsigned long long now =
+      m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle;
+  bool installed = false;
+  if (!nacked && e->replica != migration_directory::REPLICA_NONE) {
+    // Home never allocates a line it tracks as migrated (its misses go to
+    // the owner or bypass to DRAM), so no fill can be pending on it.
+    assert(!m_L2cache->is_line_busy(mf->get_addr()) &&
+           "fill pending on a line home tracks as migrated");
+    installed = m_L2cache->fill_clean(mf->get_addr(), now,
+                                      mf->get_access_sector_mask());
+  }
+  if (installed) {
+    if (e->replica == migration_directory::REPLICA_PENDING) {
+      e->replica = migration_directory::REPLICA_PRESENT;
+      ++m_stats->l2_replications[m_id];
+    }
+  } else if (e->replica == migration_directory::REPLICA_PENDING &&
+             e->replica_fills_inflight == 0) {
+    // No fill made it (owner nacked, or no clean way at home): give up for
+    // now. The owner may still think it is replicated; its next update's
+    // ack tells it otherwise.
+    e->replica = migration_directory::REPLICA_NONE;
+    e->replica_cooldown_until = now + m_config->l2_replication_cooldown;
+    ++m_stats->l2_replica_cancels[m_id];
+  }
+}
+
+bool memory_sub_partition::replica_write_must_wait(mem_fetch *mf) const {
+  assert(m_config->l2_replication_enabled);
+  if (mf->is_home_writeback() || mf->get_type() == WRITE_FORWARD) return false;
+  const bool write = mf->get_type() == WRITE_REQUEST ||
+                     (mf->get_type() == READ_REQUEST && mf->isatomic());
+  if (!write) return false;
+  // Only peer-homed lines are owned here.
+  if (mf->get_dest_chiplet() == m_chiplet_id) return false;
+  const new_addr_type block = m_config->m_L2_config.block_addr(mf->get_addr());
+  // Behind writes already held for the line (in order), even if it is no
+  // longer replicated or owned: they decide where it goes on release.
+  if (m_replica_pending.count(block)) return true;
+  if (!m_owned_replicated.count(block)) return false;
+  assert(m_owned_migrated.count(block) && "replicated line not owned");
+  return true;
+}
+
+mem_fetch *memory_sub_partition::new_replica_update(const mem_fetch *write) {
+  const new_addr_type block =
+      m_config->m_L2_config.block_addr(write->get_addr());
+  const unsigned home = m_config->get_dest_chiplet(block);
+  assert(home != m_chiplet_id);
+  mem_fetch *msg = new_migration_message(MIGRATION_REPLICA_UPDATE, block, home);
+  if (write->isatomic()) msg->set_replica_drop();
+  auto s = m_replica_serve_stamp.find(block);
+  m_replica_update_stamp[block] =
+      s == m_replica_serve_stamp.end() ? 0 : s->second;
+  ++m_stats->l2_replica_updates[m_id];
+  return msg;
+}
+
+void memory_sub_partition::park_replica_write(mem_fetch *mf, bool from_icnt) {
+  assert(m_config->l2_replication_enabled);
+  const new_addr_type block = m_config->m_L2_config.block_addr(mf->get_addr());
+  std::deque<replica_write_t> &q = m_replica_pending[block];
+  const bool first = q.empty();
+  replica_write_t w;
+  w.mf = mf;
+  w.from_icnt = from_icnt;
+  q.push_back(w);
+  ++m_stats->l2_replica_writes_parked[m_id];
+  if (first) {
+    // A line has held writes only while an update is in flight, so the
+    // first write held for it starts one (sent as the peer queue has room).
+    assert(m_owned_replicated.count(block));
+    m_migration_msg_queue.push_back(new_replica_update(mf));
+  }
+  assert(m_replica_update_stamp.count(block));
+}
+
+void memory_sub_partition::drop_replica(migration_directory::entry_t *e,
+                                        new_addr_type block) {
+  assert(m_config->l2_replication_enabled);
+  assert(e && e->valid && e->block_addr == block);
+  const unsigned long long now =
+      m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle;
+  switch (e->replica) {
+    case migration_directory::REPLICA_NONE:
+      return;
+    case migration_directory::REPLICA_PENDING:
+      // Its fills will find it gone and not install.
+      e->replica = migration_directory::REPLICA_NONE;
+      e->replica_cooldown_until = now + m_config->l2_replication_cooldown;
+      ++m_stats->l2_replica_cancels[m_id];
+      return;
+    case migration_directory::REPLICA_PRESENT: {
+      // State first, so the evict hook does not count it again.
+      e->replica = migration_directory::REPLICA_NONE;
+      e->replica_cooldown_until = now + m_config->l2_replication_cooldown;
+      const enum line_invalidate_result r =
+          m_L2cache->invalidate_line(block, false, nullptr);
+      assert(r == LINE_INVALIDATED &&
+             "a present replica is resident, clean and never busy");
+      (void)r;
+      ++m_stats->l2_replica_drops[m_id];
+      return;
+    }
+  }
+  assert(0 && "bad replica state");
+}
+
+void memory_sub_partition::apply_replica_update(mem_fetch *msg) {
+  assert(m_config->l2_replication_enabled);
+  assert(msg->get_type() == MIGRATION_REPLICA_UPDATE);
+  const new_addr_type block = msg->get_addr();
+  assert(m_config->get_dest_chiplet(block) == m_chiplet_id &&
+         "replica update sent to a bank that is not home");
+  migration_directory::entry_t *e = m_migration_dir.entry(block);
+  bool present = false;
+  if (e) {
+    assert(e->owner == msg->get_src_chiplet() &&
+           "replica update from a chiplet that is not the owner");
+    if (e->replica == migration_directory::REPLICA_PRESENT &&
+        !msg->is_replica_drop() && e->replica_fills_inflight == 0) {
+      // The write's data goes into the replica (a timing model: the
+      // replica's tags already cover what it holds), which stays clean.
+      unsigned long long alloc_time = 0;
+      assert(m_L2cache->find_resident_line(block, &alloc_time) &&
+             "present replica not resident at home");
+      (void)alloc_time;
+      present = true;
+    } else {
+      // Pending: the fill would carry data from before this write. Present
+      // with fills in flight: same for them. Atomic: no data to update with.
+      drop_replica(e, block);
+    }
+  }
+  mem_fetch *ack = new_migration_message(MIGRATION_REPLICA_ACK, block,
+                                         msg->get_src_chiplet());
+  ack->set_replica_present(present);
+  m_migration_msg_queue.push_back(ack);
+}
+
+void memory_sub_partition::apply_replica_ack(mem_fetch *msg) {
+  assert(m_config->l2_replication_enabled);
+  assert(msg->get_type() == MIGRATION_REPLICA_ACK);
+  const new_addr_type block = msg->get_addr();
+  assert(m_config->get_dest_chiplet(block) != m_chiplet_id);
+  auto it = m_replica_pending.find(block);
+  assert(it != m_replica_pending.end() && !it->second.empty() &&
+         "replica ack with no write waiting for it");
+  if (!msg->is_replica_present()) {
+    ++m_stats->l2_replica_absent_acks[m_id];
+    // Home had no replica when the update arrived. Unless this owner has
+    // served a new replica request since sending it (home may be making a
+    // new replica the ack knows nothing about), stop updating home.
+    auto s = m_replica_serve_stamp.find(block);
+    const unsigned long long served =
+        s == m_replica_serve_stamp.end() ? 0 : s->second;
+    assert(m_replica_update_stamp.count(block));
+    if (served == m_replica_update_stamp[block]) {
+      m_owned_replicated.erase(block);
+    } else {
+      ++m_stats->l2_replica_stale_acks[m_id];
+    }
+  }
+  // Release the write this ack is for.
+  if (msg->is_replica_present()) it->second.front().mf->set_replica_acked();
+  m_replica_replay.push_back(it->second.front());
+  it->second.pop_front();
+  if (it->second.empty()) {
+    m_replica_pending.erase(it);
+    m_replica_update_stamp.erase(block);
+  } else if (m_owned_replicated.count(block)) {
+    // Still replicated: the next held write updates home in turn.
+    m_migration_msg_queue.push_back(new_replica_update(it->second.front().mf));
+  } else {
+    // Not replicated (or no longer owned): release the rest, in order.
+    for (const replica_write_t &w : it->second) m_replica_replay.push_back(w);
+    m_replica_pending.erase(it);
+    m_replica_update_stamp.erase(block);
+  }
+}
+
+void memory_sub_partition::forget_owned_replica(new_addr_type block) {
+  m_owned_replicated.erase(block);
+  m_replica_serve_stamp.erase(block);
+  // m_replica_update_stamp stays while writes are held: their acks use it.
+}
+
+void memory_sub_partition::check_owner_write(const mem_fetch *mf) const {
+  assert(m_config->l2_replication_check);
+  const new_addr_type block = m_config->m_L2_config.block_addr(mf->get_addr());
+  const unsigned home = m_config->get_dest_chiplet(block);
+  assert(home != m_chiplet_id);
+  const memory_sub_partition *h =
+      m_gpu->get_sub_partition(bank_on_chiplet(home));
+  const migration_directory::entry_t *e = h->get_migration_dir().entry(block);
+  if (e && e->replica == migration_directory::REPLICA_PRESENT) {
+    // Home holds a replica as this write happens: it must have taken the
+    // write's update first, or it is now stale.
+    assert(mf->is_replica_acked() &&
+           "owner wrote a line without updating home's replica");
+  }
+}
+
+void memory_sub_partition::check_replication_invariants() const {
+  assert(m_config->l2_replication_check);
+  for (new_addr_type block : m_owned_replicated) {
+    assert(m_owned_migrated.count(block) && "replicated line not owned");
+  }
+  for (const auto &p : m_replica_pending) {
+    assert(!p.second.empty() && "empty held-write queue");
+    assert(m_replica_update_stamp.count(p.first));
+  }
+  for (const migration_directory::entry_t &e : m_migration_dir.all_entries()) {
+    if (!e.valid) continue;
+    assert(m_config->get_dest_chiplet(e.block_addr) == m_chiplet_id);
+    if (e.replica == migration_directory::REPLICA_PENDING) {
+      assert(e.replica_fills_inflight > 0 && "pending replica with no fill");
+    }
+    if (e.replica != migration_directory::REPLICA_PRESENT) continue;
+    // The replica is in home's L2.
+    unsigned long long alloc_time = 0;
+    assert(m_L2cache->find_resident_line(e.block_addr, &alloc_time) &&
+           "present replica not resident");
+    (void)alloc_time;
+    // An owner that still owns the line knows to update home.
+    const memory_sub_partition *o =
+        m_gpu->get_sub_partition(bank_on_chiplet(e.owner));
+    if (o->owns_migrated_line(e.block_addr)) {
+      assert(o->believes_replicated(e.block_addr) &&
+             "home holds a replica its owner does not update");
+    }
+  }
+}
+
+void memory_sub_partition::drop_replica_of(new_addr_type block) {
+  assert(m_config->l2_replication_enabled);
+  assert(block == m_config->m_L2_config.block_addr(block));
+  assert(m_config->get_dest_chiplet(block) == m_chiplet_id);
+  migration_directory::entry_t *e = m_migration_dir.entry(block);
+  if (e) drop_replica(e, block);
 }

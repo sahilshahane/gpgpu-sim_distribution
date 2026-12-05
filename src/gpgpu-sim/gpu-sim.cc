@@ -310,6 +310,35 @@ void memory_config::reg_options(class OptionParser *opp) {
       "with -l2_migration_enabled, keep a peer-homed line in the requester's "
       "L2 after a remote read that did not migrate it (AFM does not)",
       "0");
+  option_parser_register(
+      opp, "-l2_replication_enabled", OPT_BOOL, &l2_replication_enabled,
+      "with -l2_migration_enabled, keep a read-only replica of a migrated "
+      "line at its home once home's reads to it keep going to the owner; the "
+      "owner stays its only writer and updates the replica before each write",
+      "0");
+  option_parser_register(
+      opp, "-l2_replication_threshold", OPT_UINT32, &l2_replication_threshold,
+      "home reads forwarded to the owner, within -l2_replication_window "
+      "cycles, that make home replicate the line",
+      "4");
+  option_parser_register(opp, "-l2_replication_window", OPT_UINT32,
+                         &l2_replication_window,
+                         "cycles over which -l2_replication_threshold "
+                         "forwarded reads are counted",
+                         "10000");
+  option_parser_register(
+      opp, "-l2_replication_cooldown", OPT_UINT32, &l2_replication_cooldown,
+      "cycles after a replica is dropped before the line may replicate again",
+      "10000");
+  option_parser_register(
+      opp, "-l2_replication_check", OPT_BOOL, &l2_replication_check,
+      "assert replication's cross-chiplet invariants (slow, for testing)", "0");
+  option_parser_register(
+      opp, "-l2_replication_test_drop_period", OPT_UINT32,
+      &l2_replication_test_drop_period,
+      "testing only: every this many cycles each home bank drops one replica "
+      "(0 = never)",
+      "0");
   option_parser_register(opp, "-inter_chiplet_queue_latency", OPT_UINT32,
                          &inter_chiplet_queue_latency,
                          "latency (in cycles) for inter-chiplet queue", "100");
@@ -1374,6 +1403,16 @@ gpgpu_sim::gpgpu_sim(const gpgpu_sim_config &config, gpgpu_context *ctx)
       m_memory_stats->l2_migration_stores_sent_home);
   perf_counters.add_statistics_counter(
       m_memory_stats->l2_migration_atomics_sent_home);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_replica_requests);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_replications);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_replica_hits);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_replica_writes_parked);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_replica_updates);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_replica_absent_acks);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_replica_stale_acks);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_replica_cancels);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_replica_drops);
 
   // DRAM traffic per memory controller
   perf_counters.add_statistics_counter(m_memory_stats->dram_reads_per_mc);
@@ -2656,6 +2695,10 @@ unsigned gpgpu_sim::memcpy_migration_bank(new_addr_type addr,
     // The directory entry outlives the owner's copy until the owner's
     // directory invalidation reaches home; then the line is home's again.
     if (m_memory_sub_partition[owner_bank]->owns_migrated_line(addr)) {
+      // The copy changes the owner's line, so home's replica would be stale.
+      if (m_memory_config->l2_replication_enabled) {
+        m_memory_sub_partition[home_bank]->drop_replica_of(block);
+      }
       ++m_memory_stats->l2_migration_memcpy_owner_fills[owner_bank];
       return owner_bank;
     }
@@ -3052,6 +3095,15 @@ void gpgpu_sim::print_l2_migration_stats() const {
       &m_memory_stats->l2_migration_memcpy_owner_fills,
       &m_memory_stats->l2_migration_stores_sent_home,
       &m_memory_stats->l2_migration_atomics_sent_home,
+      &m_memory_stats->l2_replica_requests,
+      &m_memory_stats->l2_replications,
+      &m_memory_stats->l2_replica_hits,
+      &m_memory_stats->l2_replica_writes_parked,
+      &m_memory_stats->l2_replica_updates,
+      &m_memory_stats->l2_replica_absent_acks,
+      &m_memory_stats->l2_replica_stale_acks,
+      &m_memory_stats->l2_replica_cancels,
+      &m_memory_stats->l2_replica_drops,
   };
   for (const auto *c : events) {
     printf("%s\n", c->to_string().c_str());
