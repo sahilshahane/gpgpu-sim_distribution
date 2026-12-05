@@ -53,7 +53,9 @@ enum line_invalidate_result {
   LINE_ABSENT = 0,   // no resident line for the address
   LINE_BUSY,         // a sector is reserved (fill pending): line left alone
   LINE_DIRTY,        // dirty and the caller did not allow dropping dirty data
-  LINE_INVALIDATED,  // the line was resident and is now invalid
+  LINE_INVALIDATED,  // the line was resident and clean, and is now invalid
+  LINE_INVALIDATED_DIRTY,  // dirty, allowed: now invalid, and the caller got
+                           // its dirty data to write back
 };
 
 enum cache_request_status {
@@ -1015,18 +1017,23 @@ class tag_array {
                           unsigned long long *alloc_time) const;
 
   // Called with a line's block address whenever a resident line is evicted
-  // by an allocation, or invalidated by flush() or invalidate_line(). Not
-  // called by invalidate() (the owner of the hook resets its own state). An
-  // empty function (the default) disables it.
-  void set_evict_hook(std::function<void(new_addr_type)> hook) {
-    m_evict_hook = hook;
-  }
+  // by an allocation, or invalidated by flush() or invalidate_line(), and
+  // with its dirty data if it held any (else nullptr). A write-back cache's
+  // access() queues the writeback of a dirty victim it evicts; an eviction by
+  // fill() (a forced tag update) or flush() writes nothing back. Not called by
+  // invalidate() (the owner of the hook resets its own state). An empty
+  // function (the default) disables it.
+  typedef std::function<void(new_addr_type, const evicted_block_info *)>
+      evict_hook_t;
+  void set_evict_hook(evict_hook_t hook) { m_evict_hook = hook; }
   // Invalidates addr's whole line. A line with a reserved sector is left
-  // alone (LINE_BUSY), and so is a dirty one unless allow_dirty (its dirty
-  // data is then dropped, not written back). Resets the line's counter entry
-  // and calls the evict hook.
+  // alone (LINE_BUSY), and so is a dirty one unless allow_dirty: then its
+  // dirty data goes to *dirty_info (which must be given) for the caller to
+  // write back, and the result is LINE_INVALIDATED_DIRTY. Resets the line's
+  // counter entry and calls the evict hook.
   enum line_invalidate_result invalidate_line(new_addr_type addr,
-                                              bool allow_dirty);
+                                              bool allow_dirty,
+                                              evicted_block_info *dirty_info);
   // True if addr's line is resident with a reserved sector (fill pending),
   // i.e. invalidate_line() would return LINE_BUSY. Changes no state.
   bool is_line_busy(new_addr_type addr) const;
@@ -1054,7 +1061,7 @@ class tag_array {
  protected:
   cache_config &m_config;
   cache_line_counter *m_line_counter;
-  std::function<void(new_addr_type)> m_evict_hook;
+  evict_hook_t m_evict_hook;
 
   cache_block_t **m_lines; /* nbanks x nset x assoc lines in total */
 

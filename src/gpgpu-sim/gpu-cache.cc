@@ -220,6 +220,17 @@ void tag_array::init(int core_id, int type_id) {
   m_line_counter = nullptr;
 }
 
+// The dirty data of a resident, modified line, as a writeback would carry it.
+static evicted_block_info dirty_data_of(cache_block_t *line) {
+  assert(line->is_modified_line());
+  evicted_block_info dirty;
+  dirty.set_info(line->m_block_addr, line->get_modified_size(),
+                 line->get_dirty_byte_mask(), line->get_dirty_sector_mask());
+  assert(dirty.m_modified_size > 0);
+  assert(dirty.m_sector_mask.any());
+  return dirty;
+}
+
 void tag_array::allocate_line(unsigned idx, new_addr_type addr, unsigned time,
                               mem_access_sector_mask_t mask) {
   assert(idx < m_config.get_num_lines());
@@ -228,7 +239,12 @@ void tag_array::allocate_line(unsigned idx, new_addr_type addr, unsigned time,
     assert(!victim->is_reserved_line());
     // A fully invalid way holds no line, so nothing is evicted.
     if (m_evict_hook && !victim->is_invalid_line()) {
-      m_evict_hook(victim->m_block_addr);
+      if (victim->is_modified_line()) {
+        const evicted_block_info dirty = dirty_data_of(victim);
+        m_evict_hook(victim->m_block_addr, &dirty);
+      } else {
+        m_evict_hook(victim->m_block_addr, nullptr);
+      }
     }
   }
   if (m_line_counter) {
@@ -265,8 +281,11 @@ int tag_array::find_resident_index(new_addr_type addr) const {
   return found;
 }
 
-enum line_invalidate_result tag_array::invalidate_line(new_addr_type addr,
-                                                       bool allow_dirty) {
+enum line_invalidate_result tag_array::invalidate_line(
+    new_addr_type addr, bool allow_dirty, evicted_block_info *dirty_info) {
+  // Dropping dirty data silently would lose a store: whoever allows it must
+  // take the data to write it back.
+  assert(!allow_dirty || dirty_info);
   const int found = find_resident_index(addr);
   if (found < 0) return LINE_ABSENT;
   const unsigned idx = (unsigned)found;
@@ -274,8 +293,11 @@ enum line_invalidate_result tag_array::invalidate_line(new_addr_type addr,
   if (line->is_reserved_line()) return LINE_BUSY;
   const bool dirty = line->is_modified_line();
   if (dirty && !allow_dirty) return LINE_DIRTY;
+  if (dirty) *dirty_info = dirty_data_of(line);
 
-  if (m_evict_hook) m_evict_hook(line->m_block_addr);
+  if (m_evict_hook) {
+    m_evict_hook(line->m_block_addr, dirty ? dirty_info : nullptr);
+  }
   if (m_line_counter) {
     m_line_counter->reset(idx / m_config.m_assoc, line->m_tag);
   }
@@ -286,6 +308,7 @@ enum line_invalidate_result tag_array::invalidate_line(new_addr_type addr,
   if (dirty) {
     assert(m_dirty > 0);
     m_dirty--;
+    return LINE_INVALIDATED_DIRTY;
   }
   return LINE_INVALIDATED;
 }
@@ -319,7 +342,8 @@ unsigned tag_array::drop_clean_sectors(new_addr_type addr,
   // Only clean sectors were touched.
   assert(line->is_modified_line() == dirty_before);
   if (dropped > 0 && line->is_invalid_line()) {
-    if (m_evict_hook) m_evict_hook(line->m_block_addr);
+    assert(!dirty_before && "a dirty line cannot lose all its sectors here");
+    if (m_evict_hook) m_evict_hook(line->m_block_addr, nullptr);
     if (m_line_counter) {
       m_line_counter->reset(idx / m_config.m_assoc, line->m_tag);
     }
@@ -575,7 +599,11 @@ void tag_array::flush() {
   for (unsigned i = 0; i < m_config.get_num_lines(); i++)
     if (m_lines[i]->is_modified_line()) {
       // The whole line is invalidated below, so its counter entry goes too.
-      if (m_evict_hook) m_evict_hook(m_lines[i]->m_block_addr);
+      // flush() drops the dirty data (see the TODO above); the hook gets it.
+      if (m_evict_hook) {
+        const evicted_block_info dirty = dirty_data_of(m_lines[i]);
+        m_evict_hook(m_lines[i]->m_block_addr, &dirty);
+      }
       if (m_line_counter) {
         m_line_counter->reset(i / m_config.m_assoc, m_lines[i]->m_tag);
       }

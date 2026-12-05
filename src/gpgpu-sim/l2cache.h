@@ -210,7 +210,7 @@ class l2_cache : public data_cache {
   }
 
   // AFM migration hooks (see tag_array).
-  void set_evict_hook(std::function<void(new_addr_type)> hook) {
+  void set_evict_hook(tag_array::evict_hook_t hook) {
     m_tag_array->set_evict_hook(hook);
   }
   // What access() would find for mf right now, without changing any state.
@@ -219,8 +219,9 @@ class l2_cache : public data_cache {
     return m_tag_array->probe(mf->get_addr(), idx, mf, mf->is_write(), true);
   }
   enum line_invalidate_result invalidate_line(new_addr_type addr,
-                                              bool allow_dirty) {
-    return m_tag_array->invalidate_line(addr, allow_dirty);
+                                              bool allow_dirty,
+                                              evicted_block_info *dirty_info) {
+    return m_tag_array->invalidate_line(addr, allow_dirty, dirty_info);
   }
   bool is_line_busy(new_addr_type addr) const {
     return m_tag_array->is_line_busy(addr);
@@ -499,8 +500,10 @@ class memory_sub_partition {
   // At a home bank, as a remote read's reply leaves with the line's counter
   // saturated: moves the line to the requester (Sec. III-D, Fig. 6).
   void try_migrate_line(mem_fetch *mf);
-  // Called by the L2 tag array for every line it evicts or invalidates.
-  void on_l2_line_evicted(new_addr_type block_addr);
+  // Called by the L2 tag array for every line it evicts or invalidates, with
+  // its dirty data if it held any.
+  void on_l2_line_evicted(new_addr_type block_addr,
+                          const evicted_block_info *dirty);
   // Runs after a fill from the peer chiplet: installs a migrated line as
   // owned, or drops a non-migrated remote line (no replication).
   void after_remote_fill(new_addr_type addr, mem_access_sector_mask_t mask,

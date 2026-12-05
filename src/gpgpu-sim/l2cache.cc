@@ -515,7 +515,9 @@ memory_sub_partition::memory_sub_partition(
     assert(m_migration_dir.capacity() == m_config->l2_migration_dir_entries);
     // Owners learn about their evictions through this hook (Sec. III-B (1)).
     m_L2cache->set_evict_hook(
-        [this](new_addr_type block_addr) { on_l2_line_evicted(block_addr); });
+        [this](new_addr_type block_addr, const evicted_block_info *dirty) {
+          on_l2_line_evicted(block_addr, dirty);
+        });
   }
 
   unsigned int icnt_L2;
@@ -1591,7 +1593,7 @@ bool memory_sub_partition::apply_migration_message(mem_fetch *mf) {
 
   const bool was_owned = m_owned_migrated.erase(block) > 0;
   const enum line_invalidate_result r =
-      m_L2cache->invalidate_line(block, false);
+      m_L2cache->invalidate_line(block, false, nullptr);
   assert(r != LINE_BUSY && "line became busy between check and invalidate");
   if (r == LINE_DIRTY) {
     // A store made this copy the only holder of its data: writes are not
@@ -1637,7 +1639,7 @@ void memory_sub_partition::try_migrate_line(mem_fetch *mf) {
   }
   // Move the line out of home: its copy goes away, along with its counter
   // (the counter restarts from neutral, Sec. III-C).
-  switch (m_L2cache->invalidate_line(addr, false)) {
+  switch (m_L2cache->invalidate_line(addr, false, nullptr)) {
     case LINE_INVALIDATED:
       break;
     case LINE_DIRTY:
@@ -1671,8 +1673,10 @@ void memory_sub_partition::try_migrate_line(mem_fetch *mf) {
   ++m_stats->l2_migrations[m_id];
 }
 
-void memory_sub_partition::on_l2_line_evicted(new_addr_type block_addr) {
+void memory_sub_partition::on_l2_line_evicted(new_addr_type block_addr,
+                                              const evicted_block_info *dirty) {
   assert(m_config->l2_migration_enabled);
+  assert(!dirty || dirty->m_block_addr == block_addr);
   // Only lines this L2 owns as a migration target need telling home.
   if (m_owned_migrated.erase(block_addr) == 0) return;
   const unsigned home = m_config->get_dest_chiplet(block_addr);
