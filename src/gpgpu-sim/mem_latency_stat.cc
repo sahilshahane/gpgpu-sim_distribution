@@ -157,10 +157,11 @@ memory_stats_t::memory_stats_t(unsigned n_shader,
           "l2_migration_owner_invs",
           "Owner invalidations that removed the migrated line",
           mem_config->m_n_mem_sub_partition, 0),
-      l2_migration_owner_invs_dirty("l2_migration_owner_invs_dirty",
-                                    "Owner invalidations that kept a dirty "
-                                    "line (written back on eviction)",
-                                    mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_owner_invs_dirty(
+          "l2_migration_owner_invs_dirty",
+          "Owner invalidations that found a dirty line this L2 does not own "
+          "(impossible: asserted)",
+          mem_config->m_n_mem_sub_partition, 0),
       l2_migration_owner_invs_absent("l2_migration_owner_invs_absent",
                                      "Owner invalidations that found no line",
                                      mem_config->m_n_mem_sub_partition, 0),
@@ -237,6 +238,16 @@ memory_stats_t::memory_stats_t(unsigned n_shader,
       l2_migration_memcpy_owner_fills(
           "l2_migration_memcpy_owner_fills",
           "memcpy tag updates of a migrated line applied at its owner",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_stores_sent_home(
+          "l2_migration_stores_sent_home",
+          "Stores to a peer-homed line this L2 does not own, sent to the "
+          "line's home instead of written locally",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_atomics_sent_home(
+          "l2_migration_atomics_sent_home",
+          "Atomics to a peer-homed line this L2 does not own, sent to the "
+          "line's home instead of performed locally",
           mem_config->m_n_mem_sub_partition, 0),
       dram_reads_per_mc("dram_reads_per_mc",
                         "DRAM read sectors per memory controller",

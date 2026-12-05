@@ -233,6 +233,15 @@ class mem_fetch {
     m_home_writeback = true;
   }
   bool is_home_writeback() const { return m_home_writeback; }
+  // Store or atomic from a chiplet that does not own its line, sent straight
+  // to the line's home bank without touching the requester's L2 (AFM keeps
+  // a line's data at one chiplet only); the reply comes back the same way.
+  void set_sent_home() {
+    assert(m_type == WRITE_REQUEST || (m_type == READ_REQUEST && isatomic()));
+    assert(!m_sent_home && !m_dir_forwarded);
+    m_sent_home = true;
+  }
+  bool is_sent_home() const { return m_sent_home; }
   int get_line_counter_delta() const { return m_line_counter_delta; }
   unsigned long long get_line_counter_alloc_time() const {
     return m_line_counter_alloc_time;
@@ -248,6 +257,7 @@ class mem_fetch {
   bool m_owner_nack;
   bool m_home_bypass;
   bool m_home_writeback;
+  bool m_sent_home;
 
   static std::vector<void *> s_free_list;
   // request source information

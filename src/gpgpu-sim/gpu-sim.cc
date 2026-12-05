@@ -1369,6 +1369,10 @@ gpgpu_sim::gpgpu_sim(const gpgpu_sim_config &config, gpgpu_context *ctx)
       m_memory_stats->l2_migration_owner_invs_deferred);
   perf_counters.add_statistics_counter(
       m_memory_stats->l2_migration_memcpy_owner_fills);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_migration_stores_sent_home);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_migration_atomics_sent_home);
 
   // DRAM traffic per memory controller
   perf_counters.add_statistics_counter(m_memory_stats->dram_reads_per_mc);
@@ -3044,6 +3048,8 @@ void gpgpu_sim::print_l2_migration_stats() const {
       &m_memory_stats->l2_migration_forced_writebacks,
       &m_memory_stats->l2_migration_owner_invs_deferred,
       &m_memory_stats->l2_migration_memcpy_owner_fills,
+      &m_memory_stats->l2_migration_stores_sent_home,
+      &m_memory_stats->l2_migration_atomics_sent_home,
   };
   for (const auto *c : events) {
     printf("%s\n", c->to_string().c_str());

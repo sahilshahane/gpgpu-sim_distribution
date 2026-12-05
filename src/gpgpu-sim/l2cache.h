@@ -517,6 +517,9 @@ class memory_sub_partition {
   // owner, which writes it into its copy; one the owner no longer holds is
   // bounced back to home, which writes home DRAM.
   enum migration_route route_migration_write(mem_fetch *mf, bool from_icnt);
+  // A store or atomic from this chiplet's SMs to a peer-homed line this L2
+  // does not own: sent to the line's home bank, bypassing this L2.
+  enum migration_route send_to_home(mem_fetch *mf, bool from_icnt);
   // At home: a dirty migrated line's writeback from the owner goes straight
   // to home DRAM.
   enum migration_route accept_home_writeback(mem_fetch *mf, bool from_icnt);
