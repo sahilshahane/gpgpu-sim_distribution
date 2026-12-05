@@ -18,17 +18,42 @@
 // Organisation: n_sets x assoc, LRU replacement within a set. The set is the
 // line number (block address / line size) modulo n_sets.
 //
+// With -l2_replication_enabled an entry also carries the state of a read-only
+// replica of the line kept at home (see memory_sub_partition): home's SMs
+// read it locally while the owner stays the line's only writer.
+//
 // The two invalidations of Sec. III-B map onto this API:
 //  (1) the owner evicts the migrated line   -> invalidate() at the home bank;
 //  (2) insert() evicts a valid entry        -> the caller must invalidate the
 //      line at the victim's owner (insert() hands back the victim).
 class migration_directory {
  public:
+  // Home's replica of a migrated line (-l2_replication_enabled).
+  enum replica_state {
+    REPLICA_NONE = 0,  // home holds no replica
+    REPLICA_PENDING,   // a forwarded read asked the owner for one; its reply
+                       // installs it unless a store cancelled it first
+    REPLICA_PRESENT,   // home's L2 holds a clean, up-to-date replica
+  };
+
   struct entry_t {
     new_addr_type block_addr;
     unsigned owner;  // chiplet that holds the migrated line
     bool valid;
     unsigned long long last_use;  // LRU timestamp
+    // Replication trigger: home reads forwarded to the owner in the window
+    // that started at window_start.
+    unsigned fwd_reads;
+    unsigned long long window_start;
+    enum replica_state replica;
+    // Forwarded reads sent with a replica request whose replies have not
+    // come back (each may install sectors in the replica).
+    unsigned replica_fills_inflight;
+    // No new replica before this time (after one was dropped).
+    unsigned long long replica_cooldown_until;
+    // Unique per insert(): a replica fill names the entry that asked for it,
+    // so a fill for an entry since dropped never lands in a newer one.
+    unsigned long long id;
   };
 
   migration_directory() {
@@ -37,6 +62,7 @@ class migration_directory {
     m_line_size = 0;
     m_n_owners = 0;
     m_n_valid = 0;
+    m_next_id = 1;
   }
 
   migration_directory(unsigned n_sets, unsigned assoc, unsigned line_size,
@@ -50,11 +76,14 @@ class migration_directory {
     m_line_size = line_size;
     m_n_owners = n_owners;
     m_n_valid = 0;
+    m_next_id = 1;
     entry_t invalid_entry;
     invalid_entry.block_addr = 0;
     invalid_entry.owner = 0;
     invalid_entry.valid = false;
     invalid_entry.last_use = 0;
+    invalid_entry.id = 0;
+    reset_replication(&invalid_entry, 0);
     m_entries.assign((std::size_t)n_sets * assoc, invalid_entry);
   }
 
@@ -82,6 +111,13 @@ class migration_directory {
 
   bool contains(new_addr_type block_addr) const {
     return find(block_addr) != nullptr;
+  }
+
+  // The valid entry of block_addr for reading or updating its replication
+  // fields (no LRU change), or nullptr.
+  entry_t *entry(new_addr_type block_addr) { return find(block_addr); }
+  const entry_t *entry(new_addr_type block_addr) const {
+    return find(block_addr);
   }
 
   // Records that block_addr migrated to owner. The line must have no entry
@@ -122,6 +158,8 @@ class migration_directory {
     slot->owner = owner;
     slot->valid = true;
     slot->last_use = time;
+    slot->id = m_next_id++;
+    reset_replication(slot, time);
     m_n_valid++;
     assert(m_n_valid <= m_entries.size());
     return evicted;
@@ -145,12 +183,23 @@ class migration_directory {
     m_n_valid = 0;
   }
 
+  // Every way, valid or not (for consistency checks).
+  const std::vector<entry_t> &all_entries() const { return m_entries; }
+
   std::size_t size() const { return m_n_valid; }
   std::size_t capacity() const { return m_entries.size(); }
   unsigned n_sets() const { return m_n_sets; }
   unsigned assoc() const { return m_assoc; }
 
  private:
+  static void reset_replication(entry_t *e, unsigned long long time) {
+    e->fwd_reads = 0;
+    e->window_start = time;
+    e->replica = REPLICA_NONE;
+    e->replica_fills_inflight = 0;
+    e->replica_cooldown_until = 0;
+  }
+
   unsigned set_index(new_addr_type block_addr) const {
     assert(m_n_sets > 0 && "migration directory used before construction");
     return (unsigned)((block_addr / m_line_size) % m_n_sets);
@@ -187,6 +236,7 @@ class migration_directory {
   unsigned m_line_size;
   unsigned m_n_owners;
   std::size_t m_n_valid;
+  unsigned long long m_next_id;
   std::vector<entry_t> m_entries;
 };
 

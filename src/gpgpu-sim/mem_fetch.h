@@ -45,6 +45,12 @@ enum mf_type {
   // AFM migration control messages between the two chiplets' L2 banks
   MIGRATION_DIR_INV,    // owner -> home: owner evicted a migrated line
   MIGRATION_OWNER_INV,  // home -> owner: directory evicted the line's entry
+  // -l2_replication_enabled: before writing a line it knows is replicated at
+  // home, the owner sends the write's data (or, for an atomic, a drop) to
+  // home and waits for the ack; the ack says whether home's replica is still
+  // there.
+  MIGRATION_REPLICA_UPDATE,  // owner -> home
+  MIGRATION_REPLICA_ACK,     // home -> owner
 };
 
 #define MF_TUP_BEGIN(X) enum X {
@@ -178,7 +184,8 @@ class mem_fetch {
   void set_migration_message(enum mf_type type, unsigned src_chiplet,
                              unsigned dest_chiplet, unsigned sub_partition,
                              unsigned chip) {
-    assert(type == MIGRATION_DIR_INV || type == MIGRATION_OWNER_INV);
+    assert(type == MIGRATION_DIR_INV || type == MIGRATION_OWNER_INV ||
+           type == MIGRATION_REPLICA_UPDATE || type == MIGRATION_REPLICA_ACK);
     assert(src_chiplet != dest_chiplet);
     m_type = type;
     m_src_chiplet = src_chiplet;
@@ -187,7 +194,9 @@ class mem_fetch {
     m_raw_addr.chip = chip;
   }
   bool is_migration_message() const {
-    return m_type == MIGRATION_DIR_INV || m_type == MIGRATION_OWNER_INV;
+    return m_type == MIGRATION_DIR_INV || m_type == MIGRATION_OWNER_INV ||
+           m_type == MIGRATION_REPLICA_UPDATE ||
+           m_type == MIGRATION_REPLICA_ACK;
   }
   // Read reply that moves its line from the home bank to the requester.
   void set_migrated_reply() {
@@ -242,6 +251,40 @@ class mem_fetch {
     m_sent_home = true;
   }
   bool is_sent_home() const { return m_sent_home; }
+  // -l2_replication_enabled. A home read forwarded to the owner whose reply
+  // should also install a replica at home.
+  // entry_id names the directory entry that asked (see migration_directory).
+  void set_replica_fill(unsigned long long entry_id) {
+    assert(m_type == READ_REQUEST && m_dir_forwarded && !isatomic());
+    assert(!m_replica_fill && entry_id != 0);
+    m_replica_fill = true;
+    m_replica_entry_id = entry_id;
+  }
+  bool is_replica_fill() const { return m_replica_fill; }
+  unsigned long long replica_entry_id() const {
+    assert(m_replica_fill);
+    return m_replica_entry_id;
+  }
+  // A write the owner held and released on an ack saying home's replica took
+  // its update (for -l2_replication_check).
+  void set_replica_acked() { m_replica_acked = true; }
+  bool is_replica_acked() const { return m_replica_acked; }
+  // A REPLICA_UPDATE for an atomic: home drops its replica (an atomic's
+  // result is only known after it runs at the owner).
+  void set_replica_drop() {
+    assert(m_type == MIGRATION_REPLICA_UPDATE && !m_replica_drop);
+    m_replica_drop = true;
+  }
+  bool is_replica_drop() const { return m_replica_drop; }
+  // A REPLICA_ACK: whether home still holds the replica.
+  void set_replica_present(bool present) {
+    assert(m_type == MIGRATION_REPLICA_ACK);
+    m_replica_present = present;
+  }
+  bool is_replica_present() const {
+    assert(m_type == MIGRATION_REPLICA_ACK);
+    return m_replica_present;
+  }
   int get_line_counter_delta() const { return m_line_counter_delta; }
   unsigned long long get_line_counter_alloc_time() const {
     return m_line_counter_alloc_time;
@@ -253,6 +296,11 @@ class mem_fetch {
   unsigned long long m_line_counter_alloc_time;
 
   bool m_migrated_reply;
+  bool m_replica_fill;
+  unsigned long long m_replica_entry_id;
+  bool m_replica_acked;
+  bool m_replica_drop;
+  bool m_replica_present;
   bool m_dir_forwarded;
   bool m_owner_nack;
   bool m_home_bypass;

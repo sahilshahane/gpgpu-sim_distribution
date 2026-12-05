@@ -91,6 +91,11 @@ mem_fetch::mem_fetch(const mem_access_t &access, const warp_inst_t *inst,
   m_line_counter_delta = 0;
   m_line_counter_alloc_time = 0;
   m_migrated_reply = false;
+  m_replica_fill = false;
+  m_replica_entry_id = 0;
+  m_replica_acked = false;
+  m_replica_drop = false;
+  m_replica_present = false;
   m_dir_forwarded = false;
   m_owner_nack = false;
   m_home_bypass = false;
@@ -147,6 +152,11 @@ mem_fetch::mem_fetch(const mem_access_t &access,
   m_line_counter_delta = 0;
   m_line_counter_alloc_time = 0;
   m_migrated_reply = false;
+  m_replica_fill = false;
+  m_replica_entry_id = 0;
+  m_replica_acked = false;
+  m_replica_drop = false;
+  m_replica_present = false;
   m_dir_forwarded = false;
   m_owner_nack = false;
   m_home_bypass = false;
