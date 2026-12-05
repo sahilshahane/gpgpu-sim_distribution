@@ -215,6 +215,15 @@ memory_stats_t::memory_stats_t(unsigned n_shader,
           "Home-chiplet atomics forwarded by the directory to the owner "
           "(also in l2_migration_home_forwards)",
           mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_write_forwards_skipped(
+          "l2_migration_write_forwards_skipped",
+          "Write forwards not sent: a home line is not copied to the peer "
+          "(no replication)",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_write_forwards_dropped(
+          "l2_migration_write_forwards_dropped",
+          "Write forwards home ignored: the line lives at its owner",
+          mem_config->m_n_mem_sub_partition, 0),
       dram_reads_per_mc("dram_reads_per_mc",
                         "DRAM read sectors per memory controller",
                         mem_config->m_n_mem, 0),

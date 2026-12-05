@@ -675,7 +675,15 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
       assert(from_icnt == false);  // can only come from chiplet
       new_addr_type addr = mf->get_addr();
       mem_access_sector_mask_t sector_mask = mf->get_access_sector_mask();
-      force_l2_tag_update(addr, cycle, sector_mask);
+      // A line that migrated lives at its owner only: home takes no copy.
+      // (Only home has directory entries for its lines.)
+      if (m_config->l2_migration_enabled &&
+          m_migration_dir.contains(m_config->m_L2_config.block_addr(addr))) {
+        assert(m_config->get_dest_chiplet(addr) == m_chiplet_id);
+        ++m_stats->l2_migration_write_forwards_dropped[m_id];
+      } else {
+        force_l2_tag_update(addr, cycle, sector_mask);
+      }
       m_chiplet_icnt.from_peer_request()->pop();
       delete mf;
     } else if (!m_config->m_L2_config.disabled() &&
@@ -693,7 +701,8 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
       // route_migration_write() only lets a dir-forwarded store through at
       // the owner when it owns the line.
       assert(!mf->is_dir_forwarded() || !mf->is_write() || owned_store);
-      const bool no_write_forward = owned_store;
+      const bool no_write_forward =
+          mf->is_write() && write_forward_suppressed(mf, owned_store);
       // can only accept write if request queue has space for write forward
       bool interchip_free = !mf->is_write() || no_write_forward ||
                             !m_chiplet_icnt.to_peer_request()->full();
@@ -766,7 +775,11 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
           }
         } else if (status != RESERVATION_FAIL) {
           if (!m_chiplet_disabled && mf->is_write()) {
-            if (!no_write_forward) forward_write_to_peer_chiplet(mf);
+            if (!no_write_forward) {
+              forward_write_to_peer_chiplet(mf);
+            } else if (!owned_store) {
+              ++m_stats->l2_migration_write_forwards_skipped[m_id];
+            }
           }
           if (mf->is_write() &&
               (m_config->m_L2_config.m_write_alloc_policy == FETCH_ON_WRITE ||
@@ -1524,13 +1537,15 @@ void memory_sub_partition::forward_write_to_peer_chiplet(mem_fetch *mf) {
 // the owner's DRAM.
 // The owner evicting the line sends a directory invalidation to home; home
 // evicting a directory entry sends an owner invalidation to the owner.
+// Write forwards (the baseline's store replication) never copy a home line
+// into the peer (unless -l2_migration_replicate_remote), and home ignores one
+// for a migrated line.
 //
 // Simplifications: only clean home lines with no pending fill migrate; the
 // migrated reply carries just the sectors that were read; a store or atomic
 // to a peer-homed line this chiplet does not own still writes its own L2
 // (and its DRAM when evicted), as in the baseline; a dirty owned line
-// a forced tag update or flush evicts loses its data; write forwards (the
-// baseline's store replication) still copy a store into the peer's L2.
+// a forced tag update or flush evicts loses its data.
 // ---------------------------------------------------------------------------
 
 const migration_directory &memory_sub_partition::get_migration_dir() const {
@@ -1576,6 +1591,18 @@ mem_fetch *memory_sub_partition::new_migration_message(enum mf_type type,
   return msg;
 }
 
+bool memory_sub_partition::write_forward_suppressed(mem_fetch *mf,
+                                                    bool owned_store) const {
+  assert(mf->is_write());
+  if (!m_config->l2_migration_enabled) return false;
+  // A store into an owned copy stays there: home must not get a second one.
+  if (owned_store) return true;
+  // A home line is not copied into the peer's L2 (AFM has no replication;
+  // remote read fills are dropped the same way), unless asked for.
+  return !m_config->l2_migration_replicate_remote &&
+         m_config->get_dest_chiplet(mf->get_addr()) == m_chiplet_id;
+}
+
 bool memory_sub_partition::owns_migrated_line(new_addr_type addr) const {
   assert(m_config->l2_migration_enabled);
   return m_owned_migrated.count(m_config->m_L2_config.block_addr(addr)) > 0;
@@ -1594,7 +1621,7 @@ memory_sub_partition::route_migration_access(mem_fetch *mf, bool from_icnt) {
   if (mf->get_type() == WRITE_REQUEST) {
     return route_migration_write(mf, from_icnt);
   }
-  // Write forwards take the baseline path (a tag update at the peer).
+  // Write forwards are filtered where they are sent and applied.
   assert(mf->get_type() == WRITE_FORWARD);
   assert(!mf->is_dir_forwarded());
   return MIGRATION_NOT_HANDLED;

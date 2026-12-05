@@ -536,6 +536,9 @@ class memory_sub_partition {
   // its dirty data if it held any.
   void on_l2_line_evicted(new_addr_type block_addr,
                           const evicted_block_info *dirty);
+  // True if a store mf accepted here must not send a write forward to the
+  // peer under AFM migration (see cache_cycle()).
+  bool write_forward_suppressed(mem_fetch *mf, bool owned_store) const;
   // Runs after a fill from the peer chiplet: installs a migrated line as
   // owned, or drops a non-migrated remote line (no replication).
   void after_remote_fill(new_addr_type addr, mem_access_sector_mask_t mask,
