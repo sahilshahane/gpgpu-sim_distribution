@@ -121,6 +121,71 @@ memory_stats_t::memory_stats_t(unsigned n_shader,
           "l2_line_counter_saturations",
           "Line counter updates that reached the saturating maximum",
           mem_config->m_n_mem_sub_partition, 0),
+      l2_migrations(
+          "l2_migrations",
+          "Lines migrated from this home bank to the requester's chiplet",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_skipped_dirty(
+          "l2_migration_skipped_dirty",
+          "Saturating remote reads not migrated: home line dirty",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_skipped_busy(
+          "l2_migration_skipped_busy",
+          "Saturating remote reads not migrated: home line has a pending fill",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_skipped_queue("l2_migration_skipped_queue",
+                                 "Saturating remote reads not migrated: no "
+                                 "room for the owner invalidation",
+                                 mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_dir_conflicts("l2_migration_dir_conflicts",
+                                 "Directory entries evicted on a set conflict "
+                                 "(owner invalidation sent)",
+                                 mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_owner_evictions(
+          "l2_migration_owner_evictions",
+          "Migrated lines evicted at their owner (directory invalidation sent)",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_dir_invs(
+          "l2_migration_dir_invs",
+          "Directory invalidations from an owner that removed an entry",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_dir_invs_stale(
+          "l2_migration_dir_invs_stale",
+          "Directory invalidations from an owner that found no entry",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_owner_invs(
+          "l2_migration_owner_invs",
+          "Owner invalidations that removed the migrated line",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_owner_invs_dirty("l2_migration_owner_invs_dirty",
+                                    "Owner invalidations that kept a dirty "
+                                    "line (written back on eviction)",
+                                    mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_owner_invs_absent("l2_migration_owner_invs_absent",
+                                     "Owner invalidations that found no line",
+                                     mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_home_forwards(
+          "l2_migration_home_forwards",
+          "Home-chiplet reads forwarded by the directory to the owner",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_owner_hits("l2_migration_owner_hits",
+                              "Forwarded reads served by the owner's L2",
+                              mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_owner_nacks(
+          "l2_migration_owner_nacks",
+          "Forwarded reads the owner missed and sent back to home",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_home_bypass_reads(
+          "l2_migration_home_bypass_reads",
+          "Reads of a migrated line sent to home DRAM without a home L2 fill",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_owner_fills("l2_migration_owner_fills",
+                               "Migrated replies installed in the owner's L2",
+                               mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_remote_drops("l2_migration_remote_drops",
+                                "Remote-read sectors dropped from the "
+                                "requester's L2 (no replication)",
+                                mem_config->m_n_mem_sub_partition, 0),
       dram_reads_per_mc("dram_reads_per_mc",
                         "DRAM read sectors per memory controller",
                         mem_config->m_n_mem, 0),

@@ -42,6 +42,9 @@ enum mf_type {
   READ_REPLY,  // send to shader
   WRITE_ACK,
   WRITE_FORWARD,  // write request sent to other chiplet
+  // AFM migration control messages between the two chiplets' L2 banks
+  MIGRATION_DIR_INV,    // owner -> home: owner evicted a migrated line
+  MIGRATION_OWNER_INV,  // home -> owner: directory evicted the line's entry
 };
 
 #define MF_TUP_BEGIN(X) enum X {
@@ -168,6 +171,49 @@ class mem_fetch {
     m_line_counter_read_pending = false;
   }
   bool line_counter_read_pending() const { return m_line_counter_read_pending; }
+
+  // AFM migration (-l2_migration_enabled), see memory_sub_partition.
+  // Turns this mem_fetch into a migration control message (no data) from
+  // src_chiplet to the line's L2 bank sub_partition on dest_chiplet.
+  void set_migration_message(enum mf_type type, unsigned src_chiplet,
+                             unsigned dest_chiplet, unsigned sub_partition,
+                             unsigned chip) {
+    assert(type == MIGRATION_DIR_INV || type == MIGRATION_OWNER_INV);
+    assert(src_chiplet != dest_chiplet);
+    m_type = type;
+    m_src_chiplet = src_chiplet;
+    m_dest_chiplet = dest_chiplet;
+    m_raw_addr.sub_partition = sub_partition;
+    m_raw_addr.chip = chip;
+  }
+  bool is_migration_message() const {
+    return m_type == MIGRATION_DIR_INV || m_type == MIGRATION_OWNER_INV;
+  }
+  // Read reply that moves its line from the home bank to the requester.
+  void set_migrated_reply() {
+    assert(m_type == READ_REPLY && !m_migrated_reply);
+    m_migrated_reply = true;
+  }
+  bool is_migrated_reply() const { return m_migrated_reply; }
+  // Home-chiplet read the home directory sent on to the line's owner.
+  void set_dir_forwarded() {
+    assert(m_type == READ_REQUEST && !m_dir_forwarded);
+    m_dir_forwarded = true;
+  }
+  bool is_dir_forwarded() const { return m_dir_forwarded; }
+  // A dir-forwarded read the owner could not serve, sent back to home.
+  void set_owner_nack() {
+    assert(m_dir_forwarded && m_type == READ_REQUEST && !m_owner_nack);
+    m_owner_nack = true;
+  }
+  bool is_owner_nack() const { return m_owner_nack; }
+  // Read the home bank sends straight to DRAM without allocating in its L2
+  // (the line is migrated); the DRAM data goes back to the requester only.
+  void set_home_bypass() {
+    assert(m_type == READ_REQUEST && !m_home_bypass);
+    m_home_bypass = true;
+  }
+  bool is_home_bypass() const { return m_home_bypass; }
   int get_line_counter_delta() const { return m_line_counter_delta; }
   unsigned long long get_line_counter_alloc_time() const {
     return m_line_counter_alloc_time;
@@ -177,6 +223,11 @@ class mem_fetch {
   bool m_line_counter_read_pending;
   int m_line_counter_delta;
   unsigned long long m_line_counter_alloc_time;
+
+  bool m_migrated_reply;
+  bool m_dir_forwarded;
+  bool m_owner_nack;
+  bool m_home_bypass;
 
   static std::vector<void *> s_free_list;
   // request source information

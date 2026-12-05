@@ -40,12 +40,21 @@
 #include "gpu-misc.h"
 #include "mem_fetch.h"
 
+#include <functional>
 #include <iostream>
 #include "addrdec.h"
 
 #define MAX_DEFAULT_CACHE_SIZE_MULTIBLIER 4
 
 enum cache_block_state { INVALID = 0, RESERVED, VALID, MODIFIED };
+
+// Result of tag_array::invalidate_line() (AFM migration).
+enum line_invalidate_result {
+  LINE_ABSENT = 0,   // no resident line for the address
+  LINE_BUSY,         // a sector is reserved (fill pending): line left alone
+  LINE_DIRTY,        // dirty and the caller did not allow dropping dirty data
+  LINE_INVALIDATED,  // the line was resident and is now invalid
+};
 
 enum cache_request_status {
   HIT = 0,
@@ -1005,6 +1014,29 @@ class tag_array {
   bool find_resident_line(new_addr_type addr,
                           unsigned long long *alloc_time) const;
 
+  // Called with a line's block address whenever a resident line is evicted
+  // by an allocation, or invalidated by flush() or invalidate_line(). Not
+  // called by invalidate() (the owner of the hook resets its own state). An
+  // empty function (the default) disables it.
+  void set_evict_hook(std::function<void(new_addr_type)> hook) {
+    m_evict_hook = hook;
+  }
+  // Invalidates addr's whole line. A line with a reserved sector is left
+  // alone (LINE_BUSY), and so is a dirty one unless allow_dirty (its dirty
+  // data is then dropped, not written back). Resets the line's counter entry
+  // and calls the evict hook.
+  enum line_invalidate_result invalidate_line(new_addr_type addr,
+                                              bool allow_dirty);
+  // True if addr's line is resident with a reserved sector (fill pending),
+  // i.e. invalidate_line() would return LINE_BUSY. Changes no state.
+  bool is_line_busy(new_addr_type addr) const;
+  // Invalidates the sectors of addr's line in mask that are VALID (clean and
+  // filled); reserved and modified sectors are kept. If no sector is left the
+  // line is gone: its counter entry is reset and the evict hook called.
+  // Returns the number of sectors invalidated.
+  unsigned drop_clean_sectors(new_addr_type addr,
+                              mem_access_sector_mask_t mask);
+
  protected:
   // This constructor is intended for use only from derived classes that wish to
   // avoid unnecessary memory allocation that takes place in the
@@ -1016,10 +1048,13 @@ class tag_array {
   // line-counter entry, and allocates it for addr (counter starts at 0).
   void allocate_line(unsigned idx, new_addr_type addr, unsigned time,
                      mem_access_sector_mask_t mask);
+  // Index of addr's resident line (any sector not INVALID), or -1.
+  int find_resident_index(new_addr_type addr) const;
 
  protected:
   cache_config &m_config;
   cache_line_counter *m_line_counter;
+  std::function<void(new_addr_type)> m_evict_hook;
 
   cache_block_t **m_lines; /* nbanks x nset x assoc lines in total */
 

@@ -45,6 +45,7 @@
 #include "dram.h"
 #include "gpu-cache.h"
 #include "mem_latency_stat.h"
+#include "migration_directory.h"
 
 // std::pair<mem_fetch *, bool>: mf, reply_sent
 typedef std::vector<std::pair<mem_fetch *, bool>> LRCEntry;
@@ -206,6 +207,27 @@ class l2_cache : public data_cache {
   bool find_resident_line(new_addr_type addr,
                           unsigned long long *alloc_time) const {
     return m_tag_array->find_resident_line(addr, alloc_time);
+  }
+
+  // AFM migration hooks (see tag_array).
+  void set_evict_hook(std::function<void(new_addr_type)> hook) {
+    m_tag_array->set_evict_hook(hook);
+  }
+  // What access() would find for mf right now, without changing any state.
+  enum cache_request_status probe_status(mem_fetch *mf) const {
+    unsigned idx = 0;
+    return m_tag_array->probe(mf->get_addr(), idx, mf, mf->is_write(), true);
+  }
+  enum line_invalidate_result invalidate_line(new_addr_type addr,
+                                              bool allow_dirty) {
+    return m_tag_array->invalidate_line(addr, allow_dirty);
+  }
+  bool is_line_busy(new_addr_type addr) const {
+    return m_tag_array->is_line_busy(addr);
+  }
+  unsigned drop_clean_sectors(new_addr_type addr,
+                              mem_access_sector_mask_t mask) {
+    return m_tag_array->drop_clean_sectors(addr, mask);
   }
 
  private:
@@ -406,6 +428,12 @@ class memory_sub_partition {
   cache_line_counter &get_line_counter() { return m_line_counter; }
   const cache_line_counter &get_line_counter() const { return m_line_counter; }
 
+  // AFM migration (-l2_migration_enabled): the directory of lines homed at
+  // this bank that now live in the peer chiplet's L2, and the number of
+  // peer-homed lines this bank holds as their migrated owner.
+  const migration_directory &get_migration_dir() const;
+  std::size_t n_owned_migrated_lines() const { return m_owned_migrated.size(); }
+
  private:
   // data
   unsigned m_id;  //< the global sub partition ID
@@ -450,8 +478,41 @@ class memory_sub_partition {
   // this bank, records on mf the delta it owes and its line's alloc time.
   void record_line_counter_read(mem_fetch *mf, bool from_icnt);
   // Applies the counter update a read reply owes, now that it is leaving the
-  // bank, provided the line it read is still resident.
-  void apply_line_counter_read(mem_fetch *mf);
+  // bank, provided the line it read is still resident. Returns true if a
+  // remote read left the counter saturated (the AFM migration trigger).
+  bool apply_line_counter_read(mem_fetch *mf);
+
+  // ---- AFM migration (-l2_migration_enabled) ----
+  // How cache_cycle() should treat a read after route_migration_read().
+  enum migration_route {
+    MIGRATION_NOT_HANDLED,  // take the ordinary L2 access path
+    MIGRATION_CONSUMED,     // sent elsewhere: pop it from its input queue
+    MIGRATION_STALL,        // needs a queue that is full: retry next cycle
+  };
+  // Reads whose line has migrated bypass this L2: a home-chiplet read is
+  // forwarded to the owner, the owner's own read goes to home DRAM, and a
+  // forwarded read the owner cannot serve is bounced back to home.
+  enum migration_route route_migration_read(mem_fetch *mf, bool from_icnt);
+  // Applies a migration control message from the peer chiplet. Returns false
+  // (message left at the queue head) if it cannot be applied this cycle.
+  bool apply_migration_message(mem_fetch *mf);
+  // At a home bank, as a remote read's reply leaves with the line's counter
+  // saturated: moves the line to the requester (Sec. III-D, Fig. 6).
+  void try_migrate_line(mem_fetch *mf);
+  // Called by the L2 tag array for every line it evicts or invalidates.
+  void on_l2_line_evicted(new_addr_type block_addr);
+  // Runs after a fill from the peer chiplet: installs a migrated line as
+  // owned, or drops a non-migrated remote line (no replication).
+  void after_remote_fill(new_addr_type addr, mem_access_sector_mask_t mask,
+                         bool migrated);
+  // Builds a data-less migration control message for block_addr's bank on
+  // dest_chiplet.
+  mem_fetch *new_migration_message(enum mf_type type, new_addr_type block_addr,
+                                   unsigned dest_chiplet);
+  // Global id of the L2 bank with this bank's local index on chiplet.
+  unsigned bank_on_chiplet(unsigned chiplet) const;
+  // Points mf at this chiplet's copy of its L2 bank (and memory channel).
+  void retarget_to_bank(mem_fetch *mf, unsigned bank) const;
 
   // This is a cycle offset that has to be applied to the l2 accesses to account
   // for the cudamemcpy read/writes. We want GPGPU-Sim to only count cycles for
@@ -468,6 +529,14 @@ class memory_sub_partition {
 
   // Per-line (set index, tag) saturating counters
   cache_line_counter m_line_counter;
+
+  // AFM migration state. m_migration_dir: lines homed here that migrated to
+  // the peer. m_owned_migrated: block addresses of peer-homed lines this L2
+  // holds as their migrated owner. m_migration_msg_queue: directory
+  // invalidations (owner evicted a line) waiting for room in the peer queue.
+  migration_directory m_migration_dir;
+  std::unordered_set<new_addr_type> m_owned_migrated;
+  std::deque<mem_fetch *> m_migration_msg_queue;
 };
 
 class L2interface : public mem_fetch_interface {

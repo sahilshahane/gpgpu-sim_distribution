@@ -184,6 +184,26 @@ class memory_stats_t {
   // Updates that took a counter to its maximum (migration trigger).
   Statistics::UInt64MultiUnitStatsCounter l2_line_counter_saturations;
 
+  // AFM migration (-l2_migration_enabled), per sub-partition;
+  // gpgpu_sim::print_l2_migration_stats() prints them.
+  Statistics::UInt64MultiUnitStatsCounter l2_migrations;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_skipped_dirty;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_skipped_busy;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_skipped_queue;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_dir_conflicts;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_owner_evictions;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_dir_invs;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_dir_invs_stale;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_owner_invs;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_owner_invs_dirty;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_owner_invs_absent;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_home_forwards;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_owner_hits;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_owner_nacks;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_home_bypass_reads;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_owner_fills;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_remote_drops;
+
   // DRAM traffic per memory controller
   Statistics::UInt64MultiUnitStatsCounter dram_reads_per_mc;
   Statistics::UInt64MultiUnitStatsCounter dram_writes_per_mc;

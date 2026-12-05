@@ -292,6 +292,24 @@ void memory_config::reg_options(class OptionParser *opp) {
       opp, "-l2_line_counter_remote_read_delta", OPT_INT32,
       &l2_line_counter_remote_read_delta,
       "counter change when a peer-chiplet read reaches the home L2 bank", "1");
+  option_parser_register(
+      opp, "-l2_migration_enabled", OPT_BOOL, &l2_migration_enabled,
+      "AFM cache-line migration: a line whose home-bank read counter "
+      "saturates on a remote read moves to the requester's L2, tracked by a "
+      "migration directory at the home bank",
+      "0");
+  option_parser_register(opp, "-l2_migration_dir_entries", OPT_UINT32,
+                         &l2_migration_dir_entries,
+                         "migration directory entries per L2 bank", "4096");
+  option_parser_register(opp, "-l2_migration_dir_assoc", OPT_UINT32,
+                         &l2_migration_dir_assoc,
+                         "migration directory associativity", "16");
+  option_parser_register(
+      opp, "-l2_migration_replicate_remote", OPT_BOOL,
+      &l2_migration_replicate_remote,
+      "with -l2_migration_enabled, keep a peer-homed line in the requester's "
+      "L2 after a remote read that did not migrate it (AFM does not)",
+      "0");
   option_parser_register(opp, "-inter_chiplet_queue_latency", OPT_UINT32,
                          &inter_chiplet_queue_latency,
                          "latency (in cycles) for inter-chiplet queue", "100");
@@ -1296,6 +1314,38 @@ gpgpu_sim::gpgpu_sim(const gpgpu_sim_config &config, gpgpu_context *ctx)
   perf_counters.add_statistics_counter(
       m_memory_stats->l2_line_counter_saturations);
 
+  // Register AFM migration counters
+  perf_counters.add_statistics_counter(m_memory_stats->l2_migrations);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_migration_skipped_dirty);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_migration_skipped_busy);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_migration_skipped_queue);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_migration_dir_conflicts);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_migration_owner_evictions);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_migration_dir_invs);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_migration_dir_invs_stale);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_migration_owner_invs);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_migration_owner_invs_dirty);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_migration_owner_invs_absent);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_migration_home_forwards);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_migration_owner_hits);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_migration_owner_nacks);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_migration_home_bypass_reads);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_migration_owner_fills);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_migration_remote_drops);
+
   // DRAM traffic per memory controller
   perf_counters.add_statistics_counter(m_memory_stats->dram_reads_per_mc);
   perf_counters.add_statistics_counter(m_memory_stats->dram_writes_per_mc);
@@ -1847,6 +1897,7 @@ void gpgpu_sim::gpu_print_stat(unsigned long long streamID) {
   m_memory_stats->print_interchip_stats();
   // AFM per-line L2 read counter stats
   print_l2_line_counter_stats();
+  print_l2_migration_stats();
   for (unsigned i = 0; i < m_memory_config->m_n_mem; i++)
     m_memory_partition_unit[i]->print(stdout);
 
@@ -2902,4 +2953,43 @@ void sst_gpgpu_sim::SST_cycle() {
   // launch device kernel
   gpgpu_ctx->device_runtime->launch_one_device_kernel();
 #endif
+}
+
+void gpgpu_sim::print_l2_migration_stats() const {
+  if (!m_memory_config->l2_migration_enabled) return;
+  printf("L2 migration stats:\n");
+  const Statistics::UInt64MultiUnitStatsCounter *events[] = {
+      &m_memory_stats->l2_migrations,
+      &m_memory_stats->l2_migration_skipped_dirty,
+      &m_memory_stats->l2_migration_skipped_busy,
+      &m_memory_stats->l2_migration_skipped_queue,
+      &m_memory_stats->l2_migration_dir_conflicts,
+      &m_memory_stats->l2_migration_owner_evictions,
+      &m_memory_stats->l2_migration_dir_invs,
+      &m_memory_stats->l2_migration_dir_invs_stale,
+      &m_memory_stats->l2_migration_owner_invs,
+      &m_memory_stats->l2_migration_owner_invs_dirty,
+      &m_memory_stats->l2_migration_owner_invs_absent,
+      &m_memory_stats->l2_migration_home_forwards,
+      &m_memory_stats->l2_migration_owner_hits,
+      &m_memory_stats->l2_migration_owner_nacks,
+      &m_memory_stats->l2_migration_home_bypass_reads,
+      &m_memory_stats->l2_migration_owner_fills,
+      &m_memory_stats->l2_migration_remote_drops,
+  };
+  for (const auto *c : events) {
+    printf("%s\n", c->to_string().c_str());
+    printf("%s\n", c->sum().to_string().c_str());
+  }
+  unsigned long long dir_entries = 0;
+  unsigned long long dir_capacity = 0;
+  unsigned long long owned = 0;
+  for (unsigned i = 0; i < m_memory_config->m_n_mem_sub_partition; i++) {
+    dir_entries += m_memory_sub_partition[i]->get_migration_dir().size();
+    dir_capacity += m_memory_sub_partition[i]->get_migration_dir().capacity();
+    owned += m_memory_sub_partition[i]->n_owned_migrated_lines();
+  }
+  printf("l2_migration_dir_live_entries = %llu / %llu\n", dir_entries,
+         dir_capacity);
+  printf("l2_migration_owned_lines = %llu\n", owned);
 }

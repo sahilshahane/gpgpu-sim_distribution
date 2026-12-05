@@ -223,6 +223,14 @@ void tag_array::init(int core_id, int type_id) {
 void tag_array::allocate_line(unsigned idx, new_addr_type addr, unsigned time,
                               mem_access_sector_mask_t mask) {
   assert(idx < m_config.get_num_lines());
+  {
+    cache_block_t *victim = m_lines[idx];
+    assert(!victim->is_reserved_line());
+    // A fully invalid way holds no line, so nothing is evicted.
+    if (m_evict_hook && !victim->is_invalid_line()) {
+      m_evict_hook(victim->m_block_addr);
+    }
+  }
   if (m_line_counter) {
     const unsigned set_index = idx / m_config.m_assoc;
     assert(set_index == m_config.set_index(addr));
@@ -241,6 +249,82 @@ void tag_array::allocate_line(unsigned idx, new_addr_type addr, unsigned time,
   }
   m_lines[idx]->allocate(m_config.tag(addr), m_config.block_addr(addr), time,
                          mask);
+}
+
+int tag_array::find_resident_index(new_addr_type addr) const {
+  const unsigned set_index = m_config.set_index(addr);
+  const new_addr_type tag = m_config.tag(addr);
+  int found = -1;
+  for (unsigned way = 0; way < m_config.m_assoc; way++) {
+    const unsigned idx = set_index * m_config.m_assoc + way;
+    if (m_lines[idx]->m_tag == tag && !m_lines[idx]->is_invalid_line()) {
+      assert(found == -1 && "line resident in two ways of one set");
+      found = (int)idx;
+    }
+  }
+  return found;
+}
+
+enum line_invalidate_result tag_array::invalidate_line(new_addr_type addr,
+                                                       bool allow_dirty) {
+  const int found = find_resident_index(addr);
+  if (found < 0) return LINE_ABSENT;
+  const unsigned idx = (unsigned)found;
+  cache_block_t *line = m_lines[idx];
+  if (line->is_reserved_line()) return LINE_BUSY;
+  const bool dirty = line->is_modified_line();
+  if (dirty && !allow_dirty) return LINE_DIRTY;
+
+  if (m_evict_hook) m_evict_hook(line->m_block_addr);
+  if (m_line_counter) {
+    m_line_counter->reset(idx / m_config.m_assoc, line->m_tag);
+  }
+  for (unsigned j = 0; j < SECTOR_CHUNCK_SIZE; j++) {
+    line->set_status(INVALID, mem_access_sector_mask_t().set(j));
+  }
+  assert(line->is_invalid_line());
+  if (dirty) {
+    assert(m_dirty > 0);
+    m_dirty--;
+  }
+  return LINE_INVALIDATED;
+}
+
+bool tag_array::is_line_busy(new_addr_type addr) const {
+  const int found = find_resident_index(addr);
+  return found >= 0 && m_lines[(unsigned)found]->is_reserved_line();
+}
+
+unsigned tag_array::drop_clean_sectors(new_addr_type addr,
+                                       mem_access_sector_mask_t mask) {
+  const int found = find_resident_index(addr);
+  if (found < 0) return 0;
+  const unsigned idx = (unsigned)found;
+  cache_block_t *line = m_lines[idx];
+  const bool dirty_before = line->is_modified_line();
+  unsigned dropped = 0;
+  if (m_config.m_cache_type == SECTOR) {
+    for (unsigned j = 0; j < SECTOR_CHUNCK_SIZE; j++) {
+      if (!mask.test(j)) continue;
+      const mem_access_sector_mask_t one = mem_access_sector_mask_t().set(j);
+      if (line->get_status(one) != VALID) continue;
+      line->set_status(INVALID, one);
+      dropped++;
+    }
+  } else if (line->get_status(mask) == VALID) {
+    // A non-sectored line has one state for the whole line.
+    line->set_status(INVALID, mask);
+    dropped++;
+  }
+  // Only clean sectors were touched.
+  assert(line->is_modified_line() == dirty_before);
+  if (dropped > 0 && line->is_invalid_line()) {
+    if (m_evict_hook) m_evict_hook(line->m_block_addr);
+    if (m_line_counter) {
+      m_line_counter->reset(idx / m_config.m_assoc, line->m_tag);
+    }
+  }
+  return dropped;
 }
 
 bool tag_array::find_resident_line(new_addr_type addr,
@@ -491,6 +575,7 @@ void tag_array::flush() {
   for (unsigned i = 0; i < m_config.get_num_lines(); i++)
     if (m_lines[i]->is_modified_line()) {
       // The whole line is invalidated below, so its counter entry goes too.
+      if (m_evict_hook) m_evict_hook(m_lines[i]->m_block_addr);
       if (m_line_counter) {
         m_line_counter->reset(i / m_config.m_assoc, m_lines[i]->m_tag);
       }

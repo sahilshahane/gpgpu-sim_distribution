@@ -319,6 +319,24 @@ class memory_config {
     assert(l2_line_counter_max <= (unsigned)INT_MAX &&
            "-l2_line_counter_max must fit in int");
 
+    if (l2_migration_enabled) {
+      // Owners are found by flipping the chiplet id, and the peer queues only
+      // connect two chiplets.
+      assert(n_chiplet == 2 && "-l2_migration_enabled needs two chiplets");
+      assert(!m_L2_config.disabled() && "-l2_migration_enabled needs an L2");
+      assert(!m_L2_texure_only &&
+             "-l2_migration_enabled needs a non-texture-only L2");
+      // Migration is triggered by the per-line read counter saturating.
+      assert(l2_line_counter_enabled &&
+             "-l2_migration_enabled needs -l2_line_counter_enabled");
+      assert(l2_migration_dir_assoc >= 1 &&
+             "-l2_migration_dir_assoc must be >= 1");
+      assert(l2_migration_dir_entries >= l2_migration_dir_assoc &&
+             l2_migration_dir_entries % l2_migration_dir_assoc == 0 &&
+             "-l2_migration_dir_entries must be a multiple of "
+             "-l2_migration_dir_assoc");
+    }
+
     m_valid = true;
 
     sscanf(write_queue_size_opt, "%d:%d:%d",
@@ -368,6 +386,14 @@ class memory_config {
   chiplet_tpc_mapping chiplet_interleave;
   unsigned inter_chiplet_queue_size;
   unsigned inter_chiplet_queue_latency;
+
+  // AFM migration (see migration_directory.h and memory_sub_partition)
+  bool l2_migration_enabled;
+  unsigned l2_migration_dir_entries;  // per L2 bank
+  unsigned l2_migration_dir_assoc;
+  // Keep (replicate) a peer-homed line in the requester's L2 after a remote
+  // read that did not migrate it. AFM (Sec. III-D case 1) does not.
+  bool l2_migration_replicate_remote;
 
   // Per-line read counter at the home L2 bank (see cache_line_counter.h)
   bool l2_line_counter_enabled;
@@ -752,6 +778,8 @@ class gpgpu_sim : public gpgpu_t {
   // per-sub-partition event counts plus value histograms summed over all
   // sub-partitions.
   void print_l2_line_counter_stats() const;
+  // Print the AFM migration stats (-l2_migration_enabled).
+  void print_l2_migration_stats() const;
 
  protected:
   ///// data /////
