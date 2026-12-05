@@ -413,6 +413,9 @@ class memory_config {
   unsigned l2_replication_cooldown;
   // Cross-chiplet consistency checks of replication (slow; for testing).
   bool l2_replication_check;
+  // On a write to a replicated line, drop home's replica instead of updating
+  // it (replicate read-only lines only).
+  bool l2_replication_invalidate;
   // Testing only: every this many cycles each home bank drops one replica
   // (0: never), to exercise the owner learning its replica is gone.
   unsigned l2_replication_test_drop_period;

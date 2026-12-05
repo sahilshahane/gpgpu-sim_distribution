@@ -2315,9 +2315,12 @@ void memory_sub_partition::after_remote_fill(new_addr_type addr,
 // home (REPLICA_UPDATE) and waits for the ack; home updates its replica and
 // acks, so the replica is never older than the owner's copy. An atomic's
 // result only exists once it runs, so its update tells home to drop the
-// replica instead. Writes held for a line wait in order and are released one
-// per ack; an ack saying home has no replica (evicted, dropped, cancelled)
-// clears the owner's flag and releases the rest.
+// replica instead. With -l2_replication_invalidate every write does that:
+// only the first write after replication waits, the line then stays
+// owner-only, and the cooldown keeps written lines from replicating again
+// soon (only lines that stay read-only keep a replica). Writes held for a line
+// wait in order and are released one per ack; an ack saying home has no replica
+// (evicted, dropped, cancelled) clears the owner's flag and releases the rest.
 //
 // A write racing a replica fill must not leave stale data at home: an update
 // that finds the replica pending cancels it, and one that finds fills still
@@ -2419,7 +2422,12 @@ mem_fetch *memory_sub_partition::new_replica_update(const mem_fetch *write) {
   const unsigned home = m_config->get_dest_chiplet(block);
   assert(home != m_chiplet_id);
   mem_fetch *msg = new_migration_message(MIGRATION_REPLICA_UPDATE, block, home);
-  if (write->isatomic()) msg->set_replica_drop();
+  // An atomic's result only exists once it runs, so home drops its replica.
+  // Under -l2_replication_invalidate every write does: the line stops being
+  // replicated, and later writes to it need no update.
+  if (write->isatomic() || m_config->l2_replication_invalidate) {
+    msg->set_replica_drop();
+  }
   auto s = m_replica_serve_stamp.find(block);
   m_replica_update_stamp[block] =
       s == m_replica_serve_stamp.end() ? 0 : s->second;

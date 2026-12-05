@@ -331,6 +331,11 @@ void memory_config::reg_options(class OptionParser *opp) {
       "cycles after a replica is dropped before the line may replicate again",
       "10000");
   option_parser_register(
+      opp, "-l2_replication_invalidate", OPT_BOOL, &l2_replication_invalidate,
+      "with -l2_replication_enabled, a write to a replicated line invalidates "
+      "home's replica (and waits for the ack) instead of updating it",
+      "0");
+  option_parser_register(
       opp, "-l2_replication_check", OPT_BOOL, &l2_replication_check,
       "assert replication's cross-chiplet invariants (slow, for testing)", "0");
   option_parser_register(
