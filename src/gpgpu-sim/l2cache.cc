@@ -1532,9 +1532,9 @@ void memory_sub_partition::forward_write_to_peer_chiplet(mem_fetch *mf) {
 //    line, bounces them back (owner nack) to write home DRAM directly.
 // Atomics reach the L2 as reads and are routed like them, so they are
 // performed on the owner's copy (or at home DRAM when it is not there).
-// A dirty owned line the owner evicts, or drops on an owner invalidation, is
-// written back to home DRAM over the chiplet link (a home writeback), not to
-// the owner's DRAM.
+// A dirty owned line leaving the owner (eviction, an owner invalidation, or
+// a forced tag update or flush) is written back to home DRAM over the
+// chiplet link (a home writeback), not to the owner's DRAM.
 // The owner evicting the line sends a directory invalidation to home; home
 // evicting a directory entry sends an owner invalidation to the owner.
 // Write forwards (the baseline's store replication) never copy a home line
@@ -1544,8 +1544,7 @@ void memory_sub_partition::forward_write_to_peer_chiplet(mem_fetch *mf) {
 // Simplifications: only clean home lines with no pending fill migrate; the
 // migrated reply carries just the sectors that were read; a store or atomic
 // to a peer-homed line this chiplet does not own still writes its own L2
-// (and its DRAM when evicted), as in the baseline; a dirty owned line
-// a forced tag update or flush evicts loses its data.
+// (and its DRAM when evicted), as in the baseline.
 // ---------------------------------------------------------------------------
 
 const migration_directory &memory_sub_partition::get_migration_dir() const {
@@ -1973,6 +1972,13 @@ void memory_sub_partition::on_l2_line_evicted(new_addr_type block_addr,
     // An L2 access evicting it queues its writeback: cache_cycle() sends that
     // to home DRAM after the access (redirect_owned_writebacks_home()).
     m_owned_evicted_in_access.emplace_back(block_addr, dirty != nullptr);
+  } else if (dirty) {
+    // A forced tag update (write forward, memcpy) or a flush evicted it, and
+    // writes nothing back: send its dirty data home ourselves, ahead of the
+    // directory invalidation below (both leave in order as the peer queue
+    // has room).
+    m_migration_msg_queue.push_back(new_home_writeback(*dirty));
+    ++m_stats->l2_migration_forced_writebacks[m_id];
   }
   // Sent from cache_cycle() as the peer queue has room.
   m_migration_msg_queue.push_back(

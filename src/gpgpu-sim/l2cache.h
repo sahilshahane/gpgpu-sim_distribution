@@ -571,7 +571,8 @@ class memory_sub_partition {
   // AFM migration state. m_migration_dir: lines homed here that migrated to
   // the peer. m_owned_migrated: block addresses of peer-homed lines this L2
   // holds as their migrated owner. m_migration_msg_queue: directory
-  // invalidations (owner evicted a line) waiting for room in the peer queue.
+  // invalidations (owner evicted a line) and home writebacks of owned lines
+  // evicted outside an L2 access, waiting for room in the peer queue.
   migration_directory m_migration_dir;
   std::unordered_set<new_addr_type> m_owned_migrated;
   std::deque<mem_fetch *> m_migration_msg_queue;

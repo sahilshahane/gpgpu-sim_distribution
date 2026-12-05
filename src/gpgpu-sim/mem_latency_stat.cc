@@ -224,6 +224,11 @@ memory_stats_t::memory_stats_t(unsigned n_shader,
           "l2_migration_write_forwards_dropped",
           "Write forwards home ignored: the line lives at its owner",
           mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_forced_writebacks(
+          "l2_migration_forced_writebacks",
+          "Dirty owned lines evicted by a forced tag update or flush, sent "
+          "home (also in l2_migration_home_writebacks)",
+          mem_config->m_n_mem_sub_partition, 0),
       dram_reads_per_mc("dram_reads_per_mc",
                         "DRAM read sectors per memory controller",
                         mem_config->m_n_mem, 0),
