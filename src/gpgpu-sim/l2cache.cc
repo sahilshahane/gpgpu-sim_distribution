@@ -545,6 +545,8 @@ memory_sub_partition::memory_sub_partition(
 memory_sub_partition::~memory_sub_partition() {
   for (mem_fetch *msg : m_migration_msg_queue) delete msg;
   m_migration_msg_queue.clear();
+  for (mem_fetch *msg : m_deferred_owner_invs) delete msg;
+  m_deferred_owner_invs.clear();
   delete m_lrc;
   delete m_icnt_L2_queue;
   delete m_L2_dram_queue;
@@ -627,6 +629,27 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
     m_migration_msg_queue.pop_front();
   }
 
+  // Owner invalidations deferred earlier, oldest first. One for a block
+  // stays behind any older one for the same block, so they apply in order.
+  for (auto it = m_deferred_owner_invs.begin();
+       it != m_deferred_owner_invs.end();) {
+    mem_fetch *msg = *it;
+    assert(msg->get_type() == MIGRATION_OWNER_INV);
+    bool older_same_block = false;
+    for (auto o = m_deferred_owner_invs.begin(); o != it; ++o) {
+      if ((*o)->get_addr() == msg->get_addr()) {
+        older_same_block = true;
+        break;
+      }
+    }
+    if (!older_same_block && apply_migration_message(msg)) {
+      it = m_deferred_owner_invs.erase(it);
+      delete msg;
+    } else {
+      ++it;
+    }
+  }
+
   // new L2 texture accesses and/or non-texture accesses
   mem_fetch *mf = nullptr;
 
@@ -653,11 +676,23 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
     if (mf->is_migration_message()) {
       assert(m_config->l2_migration_enabled);
       assert(!from_icnt && "migration message from this chiplet's SMs");
-      if (apply_migration_message(mf)) {
-        m_chiplet_icnt.from_peer_request()->pop();
+      // An owner invalidation that cannot apply yet must not wait at the
+      // queue head: the fill it waits for can be a reply to a request stuck
+      // behind the peer's own blocked head, and the two banks then deadlock.
+      // It is set aside instead, behind any older one for the same block.
+      if (mf->get_type() == MIGRATION_OWNER_INV &&
+          owner_inv_deferred_for(mf->get_addr())) {
+        m_deferred_owner_invs.push_back(mf);
+        ++m_stats->l2_migration_owner_invs_deferred[m_id];
+      } else if (apply_migration_message(mf)) {
         delete mf;
+      } else {
+        assert(mf->get_type() == MIGRATION_OWNER_INV &&
+               "only owner invalidations wait");
+        m_deferred_owner_invs.push_back(mf);
+        ++m_stats->l2_migration_owner_invs_deferred[m_id];
       }
-      // else: retry it from the queue head next cycle
+      m_chiplet_icnt.from_peer_request()->pop();
     } else if (m_config->l2_migration_enabled &&
                (route = route_migration_access(mf, from_icnt)) !=
                    MIGRATION_NOT_HANDLED) {
@@ -963,6 +998,10 @@ unsigned memory_sub_partition::invalidateL2() {
     m_owned_migrated.clear();
     for (mem_fetch *msg : m_migration_msg_queue) delete msg;
     m_migration_msg_queue.clear();
+    // Nothing is owned any more, so a deferred owner invalidation has
+    // nothing left to drop.
+    for (mem_fetch *msg : m_deferred_owner_invs) delete msg;
+    m_deferred_owner_invs.clear();
     assert(!m_in_l2_access);
     assert(m_owned_evicted_in_access.empty());
   }
@@ -1536,7 +1575,9 @@ void memory_sub_partition::forward_write_to_peer_chiplet(mem_fetch *mf) {
 // a forced tag update or flush) is written back to home DRAM over the
 // chiplet link (a home writeback), not to the owner's DRAM.
 // The owner evicting the line sends a directory invalidation to home; home
-// evicting a directory entry sends an owner invalidation to the owner.
+// evicting a directory entry sends an owner invalidation to the owner. One
+// that cannot apply yet (a fill is pending on the line) is set aside and
+// retried, so it never blocks the peer requests queued behind it.
 // Write forwards (the baseline's store replication) never copy a home line
 // into the peer (unless -l2_migration_replicate_remote), home ignores one for
 // a migrated line, and a memcpy tag update goes to the line's home, or its
@@ -1827,6 +1868,13 @@ mem_fetch *memory_sub_partition::new_home_writeback(
   return wb;
 }
 
+bool memory_sub_partition::owner_inv_deferred_for(new_addr_type block) const {
+  for (const mem_fetch *msg : m_deferred_owner_invs) {
+    if (msg->get_addr() == block) return true;
+  }
+  return false;
+}
+
 bool memory_sub_partition::apply_migration_message(mem_fetch *mf) {
   assert(m_config->l2_migration_enabled);
   assert(mf->is_migration_message());
@@ -1859,8 +1907,8 @@ bool memory_sub_partition::apply_migration_message(mem_fetch *mf) {
   assert(mf->get_type() == MIGRATION_OWNER_INV);
   assert(m_config->get_dest_chiplet(block) != m_chiplet_id &&
          "owner invalidation sent to the line's home");
-  // A fill is pending on the line; retry once it has landed. Checked before
-  // any state changes so nothing has to be undone.
+  // A fill is pending on the line; retry (from m_deferred_owner_invs) once it
+  // has landed. Checked before any state changes so nothing has to be undone.
   if (m_L2cache->is_line_busy(block)) return false;
   const bool was_owned = m_owned_migrated.count(block) > 0;
   // An owned line's dirty data goes home with it: keep room for that

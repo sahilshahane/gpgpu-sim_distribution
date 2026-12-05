@@ -576,6 +576,12 @@ class memory_sub_partition {
   migration_directory m_migration_dir;
   std::unordered_set<new_addr_type> m_owned_migrated;
   std::deque<mem_fetch *> m_migration_msg_queue;
+  // Owner invalidations that could not apply yet (a fill is pending on the
+  // line, or no room for its home writeback), taken off the peer request
+  // queue so they do not block the requests behind them. Retried each cycle,
+  // oldest first.
+  std::deque<mem_fetch *> m_deferred_owner_invs;
+  bool owner_inv_deferred_for(new_addr_type block) const;
   // Set while cache_cycle() runs m_L2cache->access(): owned lines evicted by
   // that access (block address, dirty), for redirect_owned_writebacks_home().
   bool m_in_l2_access;

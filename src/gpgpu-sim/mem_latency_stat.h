@@ -213,6 +213,7 @@ class memory_stats_t {
   Statistics::UInt64MultiUnitStatsCounter l2_migration_write_forwards_skipped;
   Statistics::UInt64MultiUnitStatsCounter l2_migration_write_forwards_dropped;
   Statistics::UInt64MultiUnitStatsCounter l2_migration_forced_writebacks;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_owner_invs_deferred;
   Statistics::UInt64MultiUnitStatsCounter l2_migration_memcpy_owner_fills;
 
   // DRAM traffic per memory controller

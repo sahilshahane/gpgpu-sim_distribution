@@ -229,6 +229,11 @@ memory_stats_t::memory_stats_t(unsigned n_shader,
           "Dirty owned lines evicted by a forced tag update or flush, sent "
           "home (also in l2_migration_home_writebacks)",
           mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_owner_invs_deferred(
+          "l2_migration_owner_invs_deferred",
+          "Owner invalidations set aside off the peer queue to apply later "
+          "(fill pending on the line, or no room for the home writeback)",
+          mem_config->m_n_mem_sub_partition, 0),
       l2_migration_memcpy_owner_fills(
           "l2_migration_memcpy_owner_fills",
           "memcpy tag updates of a migrated line applied at its owner",
