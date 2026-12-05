@@ -203,6 +203,12 @@ class memory_stats_t {
   Statistics::UInt64MultiUnitStatsCounter l2_migration_home_bypass_reads;
   Statistics::UInt64MultiUnitStatsCounter l2_migration_owner_fills;
   Statistics::UInt64MultiUnitStatsCounter l2_migration_remote_drops;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_home_write_forwards;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_owner_writes;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_owner_write_nacks;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_home_bypass_writes;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_owner_local_writes;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_home_writebacks;
 
   // DRAM traffic per memory controller
   Statistics::UInt64MultiUnitStatsCounter dram_reads_per_mc;

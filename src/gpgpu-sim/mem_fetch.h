@@ -195,25 +195,44 @@ class mem_fetch {
     m_migrated_reply = true;
   }
   bool is_migrated_reply() const { return m_migrated_reply; }
-  // Home-chiplet read the home directory sent on to the line's owner.
+  // Home-chiplet read or store the home directory sent on to the line's
+  // owner.
   void set_dir_forwarded() {
-    assert(m_type == READ_REQUEST && !m_dir_forwarded);
+    assert((m_type == READ_REQUEST || m_type == WRITE_REQUEST) &&
+           !m_dir_forwarded);
     m_dir_forwarded = true;
   }
   bool is_dir_forwarded() const { return m_dir_forwarded; }
-  // A dir-forwarded read the owner could not serve, sent back to home.
+  // A dir-forwarded read or store the owner could not serve, sent back to
+  // home.
   void set_owner_nack() {
-    assert(m_dir_forwarded && m_type == READ_REQUEST && !m_owner_nack);
+    assert(m_dir_forwarded && !m_owner_nack);
+    assert(m_type == READ_REQUEST || m_type == WRITE_REQUEST);
     m_owner_nack = true;
   }
   bool is_owner_nack() const { return m_owner_nack; }
-  // Read the home bank sends straight to DRAM without allocating in its L2
-  // (the line is migrated); the DRAM data goes back to the requester only.
+  // Read or store the home bank sends straight to DRAM without allocating in
+  // its L2 (the line is migrated); a read's data goes back to the requester
+  // only, a store just updates home DRAM.
   void set_home_bypass() {
-    assert(m_type == READ_REQUEST && !m_home_bypass);
+    assert((m_type == READ_REQUEST || m_type == WRITE_REQUEST) &&
+           !m_home_bypass);
     m_home_bypass = true;
   }
   bool is_home_bypass() const { return m_home_bypass; }
+  // Writeback of a migrated line's dirty data from the owner's L2 (the
+  // src_chiplet) to the line's home DRAM, where the home bank sends it
+  // straight to DRAM without allocating in its L2.
+  void set_home_writeback(unsigned src_chiplet) {
+    assert(m_type == WRITE_REQUEST && get_is_write());
+    assert(get_access_type() == L2_WRBK_ACC);
+    assert(!m_home_writeback);
+    assert(src_chiplet != m_dest_chiplet &&
+           "home writeback from the line's own home");
+    m_src_chiplet = src_chiplet;
+    m_home_writeback = true;
+  }
+  bool is_home_writeback() const { return m_home_writeback; }
   int get_line_counter_delta() const { return m_line_counter_delta; }
   unsigned long long get_line_counter_alloc_time() const {
     return m_line_counter_alloc_time;
@@ -228,6 +247,7 @@ class mem_fetch {
   bool m_dir_forwarded;
   bool m_owner_nack;
   bool m_home_bypass;
+  bool m_home_writeback;
 
   static std::vector<void *> s_free_list;
   // request source information

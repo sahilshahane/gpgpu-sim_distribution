@@ -186,6 +186,30 @@ memory_stats_t::memory_stats_t(unsigned n_shader,
                                 "Remote-read sectors dropped from the "
                                 "requester's L2 (no replication)",
                                 mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_home_write_forwards(
+          "l2_migration_home_write_forwards",
+          "Home-chiplet stores forwarded by the directory to the owner",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_owner_writes(
+          "l2_migration_owner_writes",
+          "Forwarded stores written into the owner's copy of the line",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_owner_write_nacks(
+          "l2_migration_owner_write_nacks",
+          "Forwarded stores the owner no longer held, sent back to home",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_home_bypass_writes(
+          "l2_migration_home_bypass_writes",
+          "Stores of a migrated line sent to home DRAM without a home L2 fill",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_owner_local_writes(
+          "l2_migration_owner_local_writes",
+          "Owner-chiplet stores written into a line it owns (no write forward)",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_home_writebacks(
+          "l2_migration_home_writebacks",
+          "Dirty migrated lines from the owner written back to home DRAM",
+          mem_config->m_n_mem_sub_partition, 0),
       dram_reads_per_mc("dram_reads_per_mc",
                         "DRAM read sectors per memory controller",
                         mem_config->m_n_mem, 0),

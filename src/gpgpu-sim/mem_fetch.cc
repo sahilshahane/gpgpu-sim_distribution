@@ -94,6 +94,7 @@ mem_fetch::mem_fetch(const mem_access_t &access, const warp_inst_t *inst,
   m_dir_forwarded = false;
   m_owner_nack = false;
   m_home_bypass = false;
+  m_home_writeback = false;
   m_timestamp = cycle;
   m_timestamp2 = 0;
   m_status = MEM_FETCH_INITIALIZED;
@@ -148,6 +149,7 @@ mem_fetch::mem_fetch(const mem_access_t &access,
   m_dir_forwarded = false;
   m_owner_nack = false;
   m_home_bypass = false;
+  m_home_writeback = false;
   m_timestamp = cycle;
   m_timestamp2 = 0;
   m_status = MEM_FETCH_INITIALIZED;

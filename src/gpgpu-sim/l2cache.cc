@@ -457,6 +457,7 @@ memory_sub_partition::memory_sub_partition(
   m_id = sub_partition_id;
   m_config = config;
   m_line_counter = cache_line_counter(config->l2_line_counter_max);
+  m_in_l2_access = false;
   m_stats = stats;
   m_gpu = gpu;
   m_memcpy_cycle_offset = 0;
@@ -658,8 +659,7 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
       }
       // else: retry it from the queue head next cycle
     } else if (m_config->l2_migration_enabled &&
-               mf->get_type() == READ_REQUEST && !mf->isatomic() &&
-               (route = route_migration_read(mf, from_icnt)) !=
+               (route = route_migration_access(mf, from_icnt)) !=
                    MIGRATION_NOT_HANDLED) {
       if (route == MIGRATION_CONSUMED) {
         if (from_icnt) {
@@ -684,20 +684,35 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
       // L2 is enabled and access is for L2
       bool output_full = m_L2_icnt_queue->full();
       bool port_free = m_L2cache->data_port_free();
+      // A store into a line this L2 owns as its migrated owner stays here: it
+      // sends no write forward (home would get a second copy). This covers
+      // the owner's own stores and the stores home forwarded to it.
+      const bool owned_store = m_config->l2_migration_enabled &&
+                               mf->is_write() &&
+                               owns_migrated_line(mf->get_addr());
+      // route_migration_write() only lets a dir-forwarded store through at
+      // the owner when it owns the line.
+      assert(!mf->is_dir_forwarded() || !mf->is_write() || owned_store);
+      const bool no_write_forward = owned_store;
       // can only accept write if request queue has space for write forward
-      bool interchip_free =
-          !mf->is_write() || !m_chiplet_icnt.to_peer_request()->full();
+      bool interchip_free = !mf->is_write() || no_write_forward ||
+                            !m_chiplet_icnt.to_peer_request()->full();
       if (!interchip_free) {
         ++m_stats->chiplet_write_fail[m_id];
       }
       if (!output_full && port_free && interchip_free) {
         bool accepted = false;
         std::list<cache_event> events;
+        assert(!m_in_l2_access && m_owned_evicted_in_access.empty());
+        m_in_l2_access = true;
         enum cache_request_status status =
             m_L2cache->access(mf->get_addr(), mf,
                               m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle +
                                   m_memcpy_cycle_offset,
                               events);
+        m_in_l2_access = false;
+        // An owned line this access evicted takes its dirty data home.
+        if (m_config->l2_migration_enabled) redirect_owned_writebacks_home();
         bool write_sent = was_write_sent(events);
         bool read_sent = was_read_sent(events);
         MEM_SUBPART_DPRINTF("Probing L2 cache Address=%llx, status=%u\n",
@@ -712,8 +727,23 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
         // the owner when it hits, and nothing changed the L2 since.
         if (mf->is_dir_forwarded()) {
           assert(!from_icnt);
-          assert(status == HIT && "owner missed a read it was to serve");
-          ++m_stats->l2_migration_owner_hits[m_id];
+          if (mf->is_write()) {
+            // route_migration_write() found the owned line resident, so the
+            // store hit it or wrote a sector it lacked (no fetch: lazy fetch
+            // on read; access() reports that as a MISS). Either way it
+            // stayed in the owned line, which it cannot have evicted.
+            assert(owned_store && owns_migrated_line(mf->get_addr()) &&
+                   "owner lost its line to a store it was to serve");
+            if (status != RESERVATION_FAIL) {
+              ++m_stats->l2_migration_owner_writes[m_id];
+            }
+          } else {
+            assert(status == HIT && "owner missed a read it was to serve");
+            ++m_stats->l2_migration_owner_hits[m_id];
+          }
+        } else if (owned_store && status != RESERVATION_FAIL) {
+          assert(from_icnt && mf->get_src_chiplet() == m_chiplet_id);
+          ++m_stats->l2_migration_owner_local_writes[m_id];
         }
 
         if (status == HIT) {
@@ -736,7 +766,7 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
           }
         } else if (status != RESERVATION_FAIL) {
           if (!m_chiplet_disabled && mf->is_write()) {
-            forward_write_to_peer_chiplet(mf);
+            if (!no_write_forward) forward_write_to_peer_chiplet(mf);
           }
           if (mf->is_write() &&
               (m_config->m_L2_config.m_write_alloc_policy == FETCH_ON_WRITE ||
@@ -920,6 +950,8 @@ unsigned memory_sub_partition::invalidateL2() {
     m_owned_migrated.clear();
     for (mem_fetch *msg : m_migration_msg_queue) delete msg;
     m_migration_msg_queue.clear();
+    assert(!m_in_l2_access);
+    assert(m_owned_evicted_in_access.empty());
   }
   return 0;
 }
@@ -1197,6 +1229,16 @@ void L2interface::push(mem_fetch *mf) {
 }
 
 void Chipletinterface::push(mem_fetch *mf) {
+  if (mf->get_is_write()) {
+    // The only write that leaves through this port (see l2_cache::cycle()).
+    assert(mf->is_home_writeback());
+    mf->set_status(
+        IN_PARTITION_L2_TO_CHIPLET_REQUEST_QUEUE,
+        m_unit->m_gpu->gpu_sim_cycle + m_unit->m_gpu->gpu_tot_sim_cycle);
+    m_unit->m_chiplet_icnt.to_peer_request()->push(mf);
+    ++m_unit->m_stats->interchip_write_requests;
+    return;
+  }
   // Reclassify for separate statistics
   if (mf->get_access_type() == GLOBAL_ACC_R) {
     mf->set_access_type(CHIPLET_ACC_R);
@@ -1221,7 +1263,12 @@ void l2_cache::cycle() {
   if (!m_miss_queue.empty()) {
     mem_fetch *mf = m_miss_queue.front();
     uint32_t chiplet_idx = mf->get_dest_chiplet();
-    if (chiplet_idx == m_chiplet_id || mf->get_type() == WRITE_REQUEST) {
+    // A home writeback (AFM migration) carries a migrated line's dirty data
+    // from its owner back to home DRAM over the chiplet link.
+    const bool home_writeback = mf->is_home_writeback();
+    assert(!home_writeback || chiplet_idx != m_chiplet_id);
+    if (chiplet_idx == m_chiplet_id ||
+        (mf->get_type() == WRITE_REQUEST && !home_writeback)) {
       // This request belongs to the same chiplet, send it to DRAM
       // for writes, a seperate WRITE_FORWARD is generated
       // always write to local
@@ -1352,10 +1399,14 @@ mem_fetch *memory_sub_partition::get_chiplet_req() const {
   }
 
   mem_fetch *mf = m_chiplet_icnt.from_peer_request()->front().data;
+  // The only stores that cross the link are AFM's: one home forwarded to the
+  // owner, or an owner's writeback to home DRAM.
   assert(mf->get_type() == READ_REQUEST || mf->get_type() == WRITE_FORWARD ||
-         mf->is_migration_message());
-  // A dir-forwarded read is addressed to the line's home, but delivered to
-  // the owner holding the migrated line.
+         mf->is_migration_message() ||
+         (mf->get_type() == WRITE_REQUEST &&
+          (mf->is_dir_forwarded() || mf->is_home_writeback())));
+  // A dir-forwarded read or store is addressed to the line's home, but
+  // delivered to the owner holding the migrated line.
   assert(mf->get_dest_chiplet() == m_chiplet_id || mf->is_dir_forwarded());
   return mf;
 }
@@ -1375,10 +1426,12 @@ bool memory_sub_partition::handle_chiplet_reply() {
   mem_fetch *mf = m_chiplet_icnt.from_peer_reply()->front().data;
 
   if (mf->is_owner_nack()) {
-    // The owner no longer has (all of) the line this home-chiplet read was
-    // forwarded for: read it from home DRAM, still without a home L2 fill.
+    // The owner no longer has (all of) the line this home-chiplet read or
+    // store was forwarded for: read or write home DRAM, still without a home
+    // L2 fill. DRAM acks a store back to its SM like any other reply.
     assert(m_config->l2_migration_enabled);
-    assert(mf->get_type() == READ_REQUEST && mf->is_dir_forwarded());
+    assert(mf->is_dir_forwarded());
+    assert(mf->get_type() == READ_REQUEST || mf->get_type() == WRITE_REQUEST);
     assert(mf->get_src_chiplet() == m_chiplet_id &&
            mf->get_dest_chiplet() == m_chiplet_id);
     if (m_L2_dram_queue->full()) return false;
@@ -1388,18 +1441,28 @@ bool memory_sub_partition::handle_chiplet_reply() {
     mf->set_status(IN_PARTITION_L2_TO_DRAM_QUEUE,
                    m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);
     m_L2_dram_queue->push(mf);
-    ++m_stats->l2_migration_home_bypass_reads[m_id];
+    if (mf->get_type() == WRITE_REQUEST) {
+      ++m_stats->l2_migration_home_bypass_writes[m_id];
+    } else {
+      ++m_stats->l2_migration_home_bypass_reads[m_id];
+    }
     return true;
   }
 
   if (m_dram_L2_queue->full()) {
     return false;
   }
-  assert(mf->get_type() == READ_REPLY);
+  // Stores cross the link only as AFM forwards, so the only store acks coming
+  // back are for a store home forwarded to the owner.
+  assert(mf->get_type() == READ_REPLY ||
+         (mf->get_type() == WRITE_ACK && mf->is_dir_forwarded()));
   assert(mf->get_src_chiplet() == m_chiplet_id);
-  // A forwarded read the owner served: back at its home bank, it goes to the
-  // SM without a home L2 fill (it never allocated here).
-  if (mf->is_dir_forwarded()) retarget_to_bank(mf, m_id);
+  // A forwarded read or store the owner served: back at its home bank, it
+  // goes to the SM without a home L2 fill (it never allocated here).
+  if (mf->is_dir_forwarded()) {
+    retarget_to_bank(mf, m_id);
+    assert(!m_L2cache->waiting_for_fill(mf));
+  }
   m_request_tracker.erase(mf);
   m_chiplet_icnt.from_peer_reply()->pop();
   m_dram_L2_queue->push(mf);
@@ -1444,12 +1507,24 @@ void memory_sub_partition::forward_write_to_peer_chiplet(mem_fetch *mf) {
 //    reads DRAM and sends the data back without filling its own L2;
 //  - home's SMs: miss in home's L2, the directory forwards them to the owner,
 //    which replies, or bounces them back (owner nack) to read home DRAM.
+// Stores of a migrated line follow the single owner too:
+//  - owner's SMs: write the owner's copy, with no write forward to home;
+//  - home's SMs: miss in home's L2, the directory forwards them to the
+//    owner, which writes its copy and acks, or, if it no longer owns the
+//    line, bounces them back (owner nack) to write home DRAM directly.
+// A dirty owned line the owner evicts, or drops on an owner invalidation, is
+// written back to home DRAM over the chiplet link (a home writeback), not to
+// the owner's DRAM.
 // The owner evicting the line sends a directory invalidation to home; home
 // evicting a directory entry sends an owner invalidation to the owner.
 //
 // Simplifications: only clean home lines with no pending fill migrate; the
-// migrated reply carries just the sectors that were read; stores and atomics
-// are not migration-aware yet (they take the baseline path).
+// migrated reply carries just the sectors that were read; atomics are not
+// migration-aware yet (they take the baseline path); a store to a peer-homed
+// line this chiplet does not own still writes its own L2 (and its DRAM when
+// evicted), as in the baseline; a dirty owned line
+// a forced tag update or flush evicts loses its data; write forwards (the
+// baseline's store replication) still copy a store into the peer's L2.
 // ---------------------------------------------------------------------------
 
 const migration_directory &memory_sub_partition::get_migration_dir() const {
@@ -1493,6 +1568,30 @@ mem_fetch *memory_sub_partition::new_migration_message(enum mf_type type,
       bank / m_config->m_n_sub_partition_per_memory_channel);
   msg->set_status(IN_PARTITION_L2_TO_CHIPLET_REQUEST_QUEUE, cycle);
   return msg;
+}
+
+bool memory_sub_partition::owns_migrated_line(new_addr_type addr) const {
+  assert(m_config->l2_migration_enabled);
+  return m_owned_migrated.count(m_config->m_L2_config.block_addr(addr)) > 0;
+}
+
+enum memory_sub_partition::migration_route
+memory_sub_partition::route_migration_access(mem_fetch *mf, bool from_icnt) {
+  assert(m_config->l2_migration_enabled);
+  assert(!mf->is_migration_message());
+  if (mf->is_home_writeback()) return accept_home_writeback(mf, from_icnt);
+  if (mf->get_type() == READ_REQUEST) {
+    // Atomics are not migration-aware yet: they take the baseline path.
+    if (mf->isatomic()) return MIGRATION_NOT_HANDLED;
+    return route_migration_read(mf, from_icnt);
+  }
+  if (mf->get_type() == WRITE_REQUEST) {
+    return route_migration_write(mf, from_icnt);
+  }
+  // Write forwards take the baseline path (a tag update at the peer).
+  assert(mf->get_type() == WRITE_FORWARD);
+  assert(!mf->is_dir_forwarded());
+  return MIGRATION_NOT_HANDLED;
 }
 
 enum memory_sub_partition::migration_route
@@ -1555,6 +1654,142 @@ memory_sub_partition::route_migration_read(mem_fetch *mf, bool from_icnt) {
   return MIGRATION_CONSUMED;
 }
 
+enum memory_sub_partition::migration_route
+memory_sub_partition::route_migration_write(mem_fetch *mf, bool from_icnt) {
+  assert(m_config->l2_migration_enabled);
+  assert(mf->get_type() == WRITE_REQUEST && mf->get_is_write());
+  assert(!mf->is_home_writeback());
+  const unsigned long long now =
+      m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle;
+  const new_addr_type block = m_config->m_L2_config.block_addr(mf->get_addr());
+
+  if (mf->is_dir_forwarded()) {
+    // At the owner: a home-chiplet store goes into the owned copy (the
+    // ordinary L2 write path, which owned_store keeps from forwarding it
+    // back). If the line is no longer owned (evicted, invalidated, or the
+    // migrated fill has not landed yet), it goes back to home, which writes
+    // home DRAM; the owner never takes a line on home's behalf.
+    assert(!from_icnt);
+    assert(mf->get_dest_chiplet() != m_chiplet_id);
+    assert(mf->get_src_chiplet() == mf->get_dest_chiplet());
+    if (owns_migrated_line(mf->get_addr())) {
+      // The evict hook drops ownership with the line, so an owned line is
+      // resident: the store finds its tag.
+      const enum cache_request_status probe = m_L2cache->probe_status(mf);
+      assert(probe == HIT || probe == HIT_RESERVED || probe == SECTOR_MISS);
+      // Writing a sector the copy lacks must not fetch it: only lazy fetch
+      // on read writes it without a read (a fetch would go to home DRAM on
+      // home's behalf).
+      if (probe == HIT ||
+          m_config->m_L2_config.m_write_alloc_policy == LAZY_FETCH_ON_READ) {
+        return MIGRATION_NOT_HANDLED;
+      }
+    }
+    if (m_chiplet_icnt.to_peer_reply()->full()) return MIGRATION_STALL;
+    mf->set_owner_nack();
+    m_chiplet_icnt.to_peer_reply()->push(mf);
+    ++m_stats->l2_migration_owner_write_nacks[m_id];
+    return MIGRATION_CONSUMED;
+  }
+
+  // A store of a line homed on the peer, from this chiplet's SMs: the
+  // ordinary L2 write path (into the owned copy if this L2 owns the line).
+  if (mf->get_dest_chiplet() != m_chiplet_id) {
+    assert(from_icnt);
+    return MIGRATION_NOT_HANDLED;
+  }
+  // Stores reach a home bank only from its own chiplet's SMs (the owner
+  // writes its own copy, and its writebacks are home writebacks).
+  assert(from_icnt && mf->get_src_chiplet() == m_chiplet_id);
+
+  // At the home bank, only an L2 miss consults the directory, as for reads.
+  const enum cache_request_status probe = m_L2cache->probe_status(mf);
+  if (probe != MISS && probe != SECTOR_MISS) return MIGRATION_NOT_HANDLED;
+  unsigned owner = 0;
+  if (!m_migration_dir.probe(block, &owner)) return MIGRATION_NOT_HANDLED;
+  assert(owner != m_chiplet_id && "a line cannot migrate to its own home");
+
+  // A store from this chiplet's SMs: the line lives at the owner, so the
+  // store goes there.
+  assert(from_icnt && mf->get_src_chiplet() == m_chiplet_id);
+  if (m_chiplet_icnt.to_peer_request()->full()) return MIGRATION_STALL;
+  m_migration_dir.lookup(block, &owner, now);
+  mf->set_dir_forwarded();
+  // An L1 writeback gets no ack, so nothing comes back for this bank to
+  // track (the owner or home DRAM retires it).
+  if (mf->get_access_type() == L1_WRBK_ACC) m_request_tracker.erase(mf);
+  retarget_to_bank(mf, bank_on_chiplet(owner));
+  mf->set_status(IN_PARTITION_L2_TO_CHIPLET_REQUEST_QUEUE, now);
+  m_chiplet_icnt.to_peer_request()->push(mf);
+  ++m_stats->l2_migration_home_write_forwards[m_id];
+  return MIGRATION_CONSUMED;
+}
+
+enum memory_sub_partition::migration_route
+memory_sub_partition::accept_home_writeback(mem_fetch *mf, bool from_icnt) {
+  assert(m_config->l2_migration_enabled);
+  assert(mf->is_home_writeback());
+  assert(!from_icnt && "home writeback from this chiplet's SMs");
+  assert(mf->get_type() == WRITE_REQUEST && mf->get_is_write());
+  assert(mf->get_access_type() == L2_WRBK_ACC);
+  assert(mf->get_dest_chiplet() == m_chiplet_id &&
+         mf->get_src_chiplet() != m_chiplet_id);
+  assert(mf->get_sub_partition_id() == m_id &&
+         "home writeback delivered to the wrong L2 bank");
+  assert(m_config->get_dest_chiplet(mf->get_addr()) == m_chiplet_id);
+  // Home holds no copy to update (the line lives at the owner): the data
+  // goes to home DRAM, which retires the writeback (no ack).
+  if (m_L2_dram_queue->full()) return MIGRATION_STALL;
+  mf->set_status(IN_PARTITION_L2_TO_DRAM_QUEUE,
+                 m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);
+  m_L2_dram_queue->push(mf);
+  ++m_stats->l2_migration_home_writebacks[m_id];
+  return MIGRATION_CONSUMED;
+}
+
+void memory_sub_partition::redirect_owned_writebacks_home() {
+  assert(m_config->l2_migration_enabled);
+  assert(!m_in_l2_access);
+  for (const auto &evicted : m_owned_evicted_in_access) {
+    const new_addr_type block = evicted.first;
+    const bool dirty = evicted.second;
+    assert(m_config->get_dest_chiplet(block) != m_chiplet_id);
+    mem_fetch *wb = m_L2cache->find_queued_writeback(block);
+    // A clean line has nothing to write back; a write-back L2 queues the
+    // writeback of every dirty line it evicts.
+    assert((wb == nullptr || dirty) && "writeback of a clean owned line");
+    assert((wb != nullptr || !dirty ||
+            m_config->m_L2_config.get_write_policy() == WRITE_THROUGH) &&
+           "dirty owned line evicted without its writeback");
+    if (!wb) continue;
+    wb->set_home_writeback(m_chiplet_id);
+  }
+  m_owned_evicted_in_access.clear();
+}
+
+mem_fetch *memory_sub_partition::new_home_writeback(
+    const evicted_block_info &dirty) {
+  assert(m_config->l2_migration_enabled);
+  assert(dirty.m_modified_size > 0 && dirty.m_sector_mask.any());
+  const new_addr_type block = dirty.m_block_addr;
+  assert(block == m_config->m_L2_config.block_addr(block));
+  const unsigned home = m_config->get_dest_chiplet(block);
+  assert(home != m_chiplet_id);
+  const unsigned long long cycle =
+      m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle;
+  // Same shape as the L2's own eviction writeback (data_cache).
+  mem_fetch *wb = m_mf_allocator->alloc(block, L2_WRBK_ACC, active_mask_t(),
+                                        dirty.m_byte_mask, dirty.m_sector_mask,
+                                        dirty.m_modified_size, true, cycle, -1,
+                                        -1, -1, NULL, 0);
+  assert(wb->get_dest_chiplet() == home);
+  wb->set_home_writeback(m_chiplet_id);
+  retarget_to_bank(wb, bank_on_chiplet(home));
+  wb->set_status(IN_PARTITION_L2_TO_CHIPLET_REQUEST_QUEUE, cycle);
+  ++m_stats->interchip_write_requests;
+  return wb;
+}
+
 bool memory_sub_partition::apply_migration_message(mem_fetch *mf) {
   assert(m_config->l2_migration_enabled);
   assert(mf->is_migration_message());
@@ -1590,16 +1825,31 @@ bool memory_sub_partition::apply_migration_message(mem_fetch *mf) {
   // A fill is pending on the line; retry once it has landed. Checked before
   // any state changes so nothing has to be undone.
   if (m_L2cache->is_line_busy(block)) return false;
+  const bool was_owned = m_owned_migrated.count(block) > 0;
+  // An owned line's dirty data goes home with it: keep room for that
+  // writeback, again before changing anything.
+  if (was_owned && m_chiplet_icnt.to_peer_request()->full()) return false;
 
-  const bool was_owned = m_owned_migrated.erase(block) > 0;
+  m_owned_migrated.erase(block);
+  evicted_block_info dirty;
   const enum line_invalidate_result r =
-      m_L2cache->invalidate_line(block, false, nullptr);
+      m_L2cache->invalidate_line(block, was_owned, &dirty);
   assert(r != LINE_BUSY && "line became busy between check and invalidate");
   if (r == LINE_DIRTY) {
-    // A store made this copy the only holder of its data: writes are not
-    // migration-aware, and an evicted dirty line is written to this chiplet's
+    // Not owned (an owned line's dirty data is taken above): a store from
+    // this chiplet to a line it does not own wrote this copy (the baseline's
+    // local write), and an evicted dirty line is written to this chiplet's
     // DRAM. Keep it as an ordinary (unowned) line so that writeback happens.
+    assert(!was_owned);
     ++m_stats->l2_migration_owner_invs_dirty[m_id];
+    return true;
+  }
+  if (r == LINE_INVALIDATED_DIRTY) {
+    // The owned copy held the only up-to-date data: it goes to home DRAM.
+    assert(was_owned);
+    assert(!m_chiplet_icnt.to_peer_request()->full());
+    m_chiplet_icnt.to_peer_request()->push(new_home_writeback(dirty));
+    ++m_stats->l2_migration_owner_invs[m_id];
     return true;
   }
   assert(r == LINE_INVALIDATED || r == LINE_ABSENT);
@@ -1681,6 +1931,11 @@ void memory_sub_partition::on_l2_line_evicted(new_addr_type block_addr,
   if (m_owned_migrated.erase(block_addr) == 0) return;
   const unsigned home = m_config->get_dest_chiplet(block_addr);
   assert(home != m_chiplet_id && "owned migrated line homed at its owner");
+  if (m_in_l2_access) {
+    // An L2 access evicting it queues its writeback: cache_cycle() sends that
+    // to home DRAM after the access (redirect_owned_writebacks_home()).
+    m_owned_evicted_in_access.emplace_back(block_addr, dirty != nullptr);
+  }
   // Sent from cache_cycle() as the peer queue has room.
   m_migration_msg_queue.push_back(
       new_migration_message(MIGRATION_DIR_INV, block_addr, home));

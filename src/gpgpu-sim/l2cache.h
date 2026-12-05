@@ -223,6 +223,20 @@ class l2_cache : public data_cache {
                                               evicted_block_info *dirty_info) {
     return m_tag_array->invalidate_line(addr, allow_dirty, dirty_info);
   }
+  // The newest writeback of block_addr waiting in the miss queue that is not
+  // yet a home writeback, or nullptr. access() queues the writeback of a
+  // dirty victim it evicts, so right after access() this finds it.
+  mem_fetch *find_queued_writeback(new_addr_type block_addr) const {
+    for (auto it = m_miss_queue.rbegin(); it != m_miss_queue.rend(); ++it) {
+      mem_fetch *mf = *it;
+      if (mf->get_access_type() == L2_WRBK_ACC &&
+          mf->get_addr() == block_addr && !mf->is_home_writeback()) {
+        assert(mf->get_type() == WRITE_REQUEST);
+        return mf;
+      }
+    }
+    return nullptr;
+  }
   bool is_line_busy(new_addr_type addr) const {
     return m_tag_array->is_line_busy(addr);
   }
@@ -434,6 +448,8 @@ class memory_sub_partition {
   // peer-homed lines this bank holds as their migrated owner.
   const migration_directory &get_migration_dir() const;
   std::size_t n_owned_migrated_lines() const { return m_owned_migrated.size(); }
+  // True if this L2 holds the line of addr as its migrated owner.
+  bool owns_migrated_line(new_addr_type addr) const;
 
  private:
   // data
@@ -490,10 +506,26 @@ class memory_sub_partition {
     MIGRATION_CONSUMED,     // sent elsewhere: pop it from its input queue
     MIGRATION_STALL,        // needs a queue that is full: retry next cycle
   };
+  // Sends mf down the migration-aware path when it needs one (a read or
+  // store of a migrated line, or a home writeback), else MIGRATION_NOT_HANDLED.
+  enum migration_route route_migration_access(mem_fetch *mf, bool from_icnt);
   // Reads whose line has migrated bypass this L2: a home-chiplet read is
   // forwarded to the owner, the owner's own read goes to home DRAM, and a
   // forwarded read the owner cannot serve is bounced back to home.
   enum migration_route route_migration_read(mem_fetch *mf, bool from_icnt);
+  // Stores of a migrated line: a home-chiplet store is forwarded to the
+  // owner, which writes it into its copy; one the owner no longer holds is
+  // bounced back to home, which writes home DRAM.
+  enum migration_route route_migration_write(mem_fetch *mf, bool from_icnt);
+  // At home: a dirty migrated line's writeback from the owner goes straight
+  // to home DRAM.
+  enum migration_route accept_home_writeback(mem_fetch *mf, bool from_icnt);
+  // Right after an L2 access: turns the writebacks of owned lines it evicted
+  // into home writebacks, so the dirty data goes to home DRAM.
+  void redirect_owned_writebacks_home();
+  // A home writeback carrying the dirty data of an owned line that left this
+  // L2 without the cache writing it back, for the caller to send to home.
+  mem_fetch *new_home_writeback(const evicted_block_info &dirty);
   // Applies a migration control message from the peer chiplet. Returns false
   // (message left at the queue head) if it cannot be applied this cycle.
   bool apply_migration_message(mem_fetch *mf);
@@ -540,6 +572,10 @@ class memory_sub_partition {
   migration_directory m_migration_dir;
   std::unordered_set<new_addr_type> m_owned_migrated;
   std::deque<mem_fetch *> m_migration_msg_queue;
+  // Set while cache_cycle() runs m_L2cache->access(): owned lines evicted by
+  // that access (block address, dirty), for redirect_owned_writebacks_home().
+  bool m_in_l2_access;
+  std::vector<std::pair<new_addr_type, bool>> m_owned_evicted_in_access;
 };
 
 class L2interface : public mem_fetch_interface {
