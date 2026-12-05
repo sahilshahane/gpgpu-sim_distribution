@@ -1040,6 +1040,12 @@ class tag_array {
   // True if addr's line is resident with a reserved sector (fill pending),
   // i.e. invalidate_line() would return LINE_BUSY. Changes no state.
   bool is_line_busy(new_addr_type addr) const;
+  // Fills the sectors in mask of addr's line as clean (a forced fill, e.g. a
+  // replica) unless that would evict a dirty line (a forced fill writes
+  // nothing back), touch a reserved line, or add to a dirty line. Returns
+  // true if the sectors are now valid.
+  bool fill_clean(new_addr_type addr, unsigned time,
+                  mem_access_sector_mask_t mask);
   // Invalidates the sectors of addr's line in mask that are VALID (clean and
   // filled); reserved and modified sectors are kept. If no sector is left the
   // line is gone: its counter entry is reset and the evict hook called.

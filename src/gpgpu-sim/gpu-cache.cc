@@ -318,6 +318,41 @@ bool tag_array::is_line_busy(new_addr_type addr) const {
   return found >= 0 && m_lines[(unsigned)found]->is_reserved_line();
 }
 
+bool tag_array::fill_clean(new_addr_type addr, unsigned time,
+                           mem_access_sector_mask_t mask) {
+  assert(mask.any());
+  unsigned idx = 0;
+  const enum cache_request_status status = probe(addr, idx, mask, false);
+  switch (status) {
+    case HIT:
+      return true;
+    case HIT_RESERVED:
+    case RESERVATION_FAIL:
+      return false;
+    case MISS:
+      // idx is the victim way: an invalid or clean line can go.
+      if (!m_lines[idx]->is_invalid_line() &&
+          m_lines[idx]->is_modified_line()) {
+        return false;
+      }
+      break;
+    case SECTOR_MISS:
+      // The line is resident: keep a dirty one as it is, and leave one with
+      // a sector reserved for a pending fill to that fill (the MSHR owns it).
+      if (m_lines[idx]->is_modified_line()) return false;
+      if (m_lines[idx]->is_reserved_line()) return false;
+      break;
+    default:
+      assert(0 && "unexpected probe result");
+      return false;
+  }
+  mem_access_byte_mask_t byte_mask;
+  fill(addr, time, mask, byte_mask, false);
+  assert(probe(addr, idx, mask, false) == HIT);
+  assert(!m_lines[idx]->is_modified_line());
+  return true;
+}
+
 unsigned tag_array::drop_clean_sectors(new_addr_type addr,
                                        mem_access_sector_mask_t mask) {
   const int found = find_resident_index(addr);
