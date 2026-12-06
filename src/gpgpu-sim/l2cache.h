@@ -468,7 +468,8 @@ class memory_sub_partition {
   std::size_t n_owned_migrated_lines() const { return m_owned_migrated.size(); }
   // True if this L2 holds the line of addr as its migrated owner.
   bool owns_migrated_line(new_addr_type addr) const;
-  // At home (-l2_replication_enabled): drops the replica of block, if any.
+  // At home (-l2_replication_enabled): drops the replica of block, if any
+  // (a memcpy wrote the line).
   void drop_replica_of(new_addr_type block);
   // At the owner: whether this L2 updates home before writing block.
   bool believes_replicated(new_addr_type block) const {
@@ -593,8 +594,27 @@ class memory_sub_partition {
   void apply_replica_update(mem_fetch *msg);
   // At the owner: releases the write the ack is for.
   void apply_replica_ack(mem_fetch *msg);
+  // Why a replica is dropped (for the l2_replica_drops_* / cancels split).
+  enum replica_drop_reason {
+    REPLICA_DROP_HOME_WRITE,   // home DRAM took a kernel's write or atomic
+    REPLICA_DROP_MEMCPY,       // a memcpy wrote the line
+    REPLICA_DROP_OWNER_WRITE,  // the owner's update says drop
+    REPLICA_DROP_FILL_RACE,    // the owner's update found fills in flight
+    REPLICA_DROP_TEST,         // -l2_replication_test_drop_period
+  };
+  // Counts a message on the peer reply queue as it is popped.
+  void record_peer_reply_arrival(const mem_fetch *mf);
   // At home: drops the replica of the directory entry e (block).
-  void drop_replica(migration_directory::entry_t *e, new_addr_type block);
+  void drop_replica(migration_directory::entry_t *e, new_addr_type block,
+                    enum replica_drop_reason reason);
+  // At home: a present replica of e leaves home's L2; counts it if it never
+  // served a read.
+  void note_replica_gone(const migration_directory::entry_t *e);
+  // After a read from this chiplet's SMs was accepted by this L2 (status is
+  // not RESERVATION_FAIL): records its read path and counts a replica hit.
+  // pre_probe is the tag probe just before the access.
+  void note_sm_read_access(mem_fetch *mf, enum cache_request_status pre_probe,
+                           enum cache_request_status status);
   // At the owner: forgets block's replica state as its ownership ends.
   void forget_owned_replica(new_addr_type block);
   // -l2_replication_check: the owner is about to perform write mf on an
@@ -646,6 +666,9 @@ class memory_sub_partition {
   // that access (block address, dirty), for redirect_owned_writebacks_home().
   bool m_in_l2_access;
   std::vector<std::pair<new_addr_type, bool>> m_owned_evicted_in_access;
+  // Set while on_replica_fill_reply() installs a replica: lines evicted then
+  // were pushed out by the replica (l2_replica_fill_evictions).
+  bool m_in_replica_fill;
   // Replication, owner side. m_owned_replicated: owned lines this L2 believes
   // home holds a replica of (an ack saying otherwise clears it).
   // m_replica_pending: per line, writes held for a replica ack, oldest first;

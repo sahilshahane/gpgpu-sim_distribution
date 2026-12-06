@@ -1418,6 +1418,55 @@ gpgpu_sim::gpgpu_sim(const gpgpu_sim_config &config, gpgpu_context *ctx)
   perf_counters.add_statistics_counter(m_memory_stats->l2_replica_stale_acks);
   perf_counters.add_statistics_counter(m_memory_stats->l2_replica_cancels);
   perf_counters.add_statistics_counter(m_memory_stats->l2_replica_drops);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_migration_owner_nacks_absent);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_migration_owner_nacks_sector_miss);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_migration_owner_nacks_reserved);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_migration_owner_nacks_not_owned);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_replica_triggers);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_replica_sector_fills);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_replica_blocked_cooldown);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_replica_blocked_inflight);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_replication_window_resets);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_replica_cancels_nack);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_replica_cancels_no_way);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_replica_cancels_write);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_replica_drops_evicted);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_replica_drops_dir_conflict);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_replica_drops_home_write);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_replica_drops_memcpy);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_replica_drops_owner_write);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_replica_drops_fill_race);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_replica_drops_test);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_replica_released);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_replica_dead_drops);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_replica_fill_evictions);
+  perf_counters.add_statistics_counter(
+      m_memory_stats->l2_replica_fill_evicted_owned);
+  perf_counters.add_statistics_counter(m_memory_stats->link_read_requests);
+  perf_counters.add_statistics_counter(m_memory_stats->link_read_replies);
+  perf_counters.add_statistics_counter(m_memory_stats->link_nacks);
+  perf_counters.add_statistics_counter(m_memory_stats->link_writes);
+  perf_counters.add_statistics_counter(m_memory_stats->link_write_acks);
+  perf_counters.add_statistics_counter(m_memory_stats->link_write_forwards);
+  perf_counters.add_statistics_counter(m_memory_stats->link_control);
+  perf_counters.add_statistics_counter(m_memory_stats->link_bytes);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_read_path_reads);
+  perf_counters.add_statistics_counter(m_memory_stats->l2_read_path_latency);
 
   // DRAM traffic per memory controller
   perf_counters.add_statistics_counter(m_memory_stats->dram_reads_per_mc);
@@ -3109,6 +3158,37 @@ void gpgpu_sim::print_l2_migration_stats() const {
       &m_memory_stats->l2_replica_stale_acks,
       &m_memory_stats->l2_replica_cancels,
       &m_memory_stats->l2_replica_drops,
+      &m_memory_stats->l2_migration_owner_nacks_absent,
+      &m_memory_stats->l2_migration_owner_nacks_sector_miss,
+      &m_memory_stats->l2_migration_owner_nacks_reserved,
+      &m_memory_stats->l2_migration_owner_nacks_not_owned,
+      &m_memory_stats->l2_replica_triggers,
+      &m_memory_stats->l2_replica_sector_fills,
+      &m_memory_stats->l2_replica_blocked_cooldown,
+      &m_memory_stats->l2_replica_blocked_inflight,
+      &m_memory_stats->l2_replication_window_resets,
+      &m_memory_stats->l2_replica_cancels_nack,
+      &m_memory_stats->l2_replica_cancels_no_way,
+      &m_memory_stats->l2_replica_cancels_write,
+      &m_memory_stats->l2_replica_drops_evicted,
+      &m_memory_stats->l2_replica_drops_dir_conflict,
+      &m_memory_stats->l2_replica_drops_home_write,
+      &m_memory_stats->l2_replica_drops_memcpy,
+      &m_memory_stats->l2_replica_drops_owner_write,
+      &m_memory_stats->l2_replica_drops_fill_race,
+      &m_memory_stats->l2_replica_drops_test,
+      &m_memory_stats->l2_replica_released,
+      &m_memory_stats->l2_replica_dead_drops,
+      &m_memory_stats->l2_replica_fill_evictions,
+      &m_memory_stats->l2_replica_fill_evicted_owned,
+      &m_memory_stats->link_read_requests,
+      &m_memory_stats->link_read_replies,
+      &m_memory_stats->link_nacks,
+      &m_memory_stats->link_writes,
+      &m_memory_stats->link_write_acks,
+      &m_memory_stats->link_write_forwards,
+      &m_memory_stats->link_control,
+      &m_memory_stats->link_bytes,
   };
   for (const auto *c : events) {
     printf("%s\n", c->to_string().c_str());
@@ -3125,4 +3205,74 @@ void gpgpu_sim::print_l2_migration_stats() const {
   printf("l2_migration_dir_live_entries = %llu / %llu\n", dir_entries,
          dir_capacity);
   printf("l2_migration_owned_lines = %llu\n", owned);
+  unsigned long long live_replicas = 0;
+  for (unsigned i = 0; i < m_memory_config->m_n_mem_sub_partition; i++) {
+    for (const migration_directory::entry_t &e :
+         m_memory_sub_partition[i]->get_migration_dir().all_entries()) {
+      if (e.valid && e.replica == migration_directory::REPLICA_PRESENT) {
+        live_replicas++;
+      }
+    }
+  }
+  printf("l2_replica_live = %llu\n", live_replicas);
+
+  // The split counters add up to their totals.
+  const struct {
+    const Statistics::UInt64MultiUnitStatsCounter *total;
+    std::vector<const Statistics::UInt64MultiUnitStatsCounter *> parts;
+  } splits[] = {
+      {&m_memory_stats->l2_migration_owner_nacks,
+       {&m_memory_stats->l2_migration_owner_nacks_absent,
+        &m_memory_stats->l2_migration_owner_nacks_sector_miss,
+        &m_memory_stats->l2_migration_owner_nacks_reserved,
+        &m_memory_stats->l2_migration_owner_nacks_not_owned}},
+      {&m_memory_stats->l2_replica_requests,
+       {&m_memory_stats->l2_replica_triggers,
+        &m_memory_stats->l2_replica_sector_fills}},
+      {&m_memory_stats->l2_replica_cancels,
+       {&m_memory_stats->l2_replica_cancels_nack,
+        &m_memory_stats->l2_replica_cancels_no_way,
+        &m_memory_stats->l2_replica_cancels_write}},
+      {&m_memory_stats->l2_replica_drops,
+       {&m_memory_stats->l2_replica_drops_evicted,
+        &m_memory_stats->l2_replica_drops_dir_conflict,
+        &m_memory_stats->l2_replica_drops_home_write,
+        &m_memory_stats->l2_replica_drops_memcpy,
+        &m_memory_stats->l2_replica_drops_owner_write,
+        &m_memory_stats->l2_replica_drops_fill_race,
+        &m_memory_stats->l2_replica_drops_test}},
+  };
+  for (const auto &sp : splits) {
+    for (unsigned i = 0; i < m_memory_config->m_n_mem_sub_partition; i++) {
+      unsigned long long parts = 0;
+      for (const auto *p : sp.parts) parts += p->value(i);
+      assert(parts == sp.total->value(i) && "split counters do not add up");
+    }
+  }
+  // Every replica made is still present, was dropped, or was released (each
+  // counted once).
+  assert(m_memory_stats->l2_replications.sum().value() ==
+             m_memory_stats->l2_replica_drops.sum().value() +
+                 m_memory_stats->l2_replica_released.sum().value() +
+                 live_replicas &&
+         "replicas made != dropped + released + live");
+  assert(m_memory_stats->l2_replica_dead_drops.sum().value() <=
+         m_memory_stats->l2_replica_drops.sum().value() +
+             m_memory_stats->l2_replica_released.sum().value());
+
+  // Loads by L2 path: count, mean latency at the SM (issue to reply).
+  printf("L2 read paths (loads back at the SM, cycles issue->SM):\n");
+  unsigned long long all_reads = 0, all_lat = 0;
+  for (unsigned p = 1; p < L2_PATH_N; p++) {
+    const unsigned long long n = m_memory_stats->l2_read_path_reads.value(p);
+    const unsigned long long lat =
+        m_memory_stats->l2_read_path_latency.value(p);
+    all_reads += n;
+    all_lat += lat;
+    printf("l2_read_path[%s] = %llu reads, %.1f avg latency\n",
+           l2_read_path_name[p], n, n ? (double)lat / n : 0.0);
+  }
+  assert(m_memory_stats->l2_read_path_reads.value(L2_PATH_NONE) == 0);
+  printf("l2_read_path[all] = %llu reads, %.1f avg latency\n", all_reads,
+         all_reads ? (double)all_lat / all_reads : 0.0);
 }

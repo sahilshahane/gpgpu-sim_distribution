@@ -33,6 +33,10 @@
 #include "shader.h"
 #include "visualizer.h"
 
+const char *l2_read_path_name[L2_PATH_N] = {
+    "none",   "local_hit",   "replica_hit",   "local_miss", "owned_hit",
+    "remote", "mshr_merged", "fwd_owner_hit", "fwd_nack"};
+
 unsigned mem_fetch::sm_next_mf_request_uid = 1;
 std::vector<void *> mem_fetch::s_free_list;
 
@@ -90,6 +94,7 @@ mem_fetch::mem_fetch(const mem_access_t &access, const warp_inst_t *inst,
   m_line_counter_read_pending = false;
   m_line_counter_delta = 0;
   m_line_counter_alloc_time = 0;
+  m_l2_read_path = L2_PATH_NONE;
   m_migrated_reply = false;
   m_replica_fill = false;
   m_replica_entry_id = 0;
@@ -151,6 +156,7 @@ mem_fetch::mem_fetch(const mem_access_t &access,
   m_line_counter_read_pending = false;
   m_line_counter_delta = 0;
   m_line_counter_alloc_time = 0;
+  m_l2_read_path = L2_PATH_NONE;
   m_migrated_reply = false;
   m_replica_fill = false;
   m_replica_entry_id = 0;

@@ -51,6 +51,8 @@ class migration_directory {
     unsigned replica_fills_inflight;
     // No new replica before this time (after one was dropped).
     unsigned long long replica_cooldown_until;
+    // Reads the present replica served at home (statistics only).
+    unsigned long long replica_hits;
     // Unique per insert(): a replica fill names the entry that asked for it,
     // so a fill for an entry since dropped never lands in a newer one.
     unsigned long long id;
@@ -198,6 +200,7 @@ class migration_directory {
     e->replica = REPLICA_NONE;
     e->replica_fills_inflight = 0;
     e->replica_cooldown_until = 0;
+    e->replica_hits = 0;
   }
 
   unsigned set_index(new_addr_type block_addr) const {

@@ -288,6 +288,132 @@ memory_stats_t::memory_stats_t(unsigned n_shader,
                        "Replicas dropped at home (evicted, atomic, or a write "
                        "racing a fill)",
                        mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_owner_nacks_absent(
+          "l2_migration_owner_nacks_absent",
+          "Owner nacks: the line is not in the owner's L2",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_owner_nacks_sector_miss(
+          "l2_migration_owner_nacks_sector_miss",
+          "Owner nacks: the owner's L2 holds the line but not the sector",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_owner_nacks_reserved(
+          "l2_migration_owner_nacks_reserved",
+          "Owner nacks: the sector's fill is still pending at the owner",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_migration_owner_nacks_not_owned(
+          "l2_migration_owner_nacks_not_owned",
+          "Owner nacks: a replica request hit a copy the owner does not own",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_triggers(
+          "l2_replica_triggers",
+          "Forwarded reads that started a replica (threshold reached)",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_sector_fills(
+          "l2_replica_sector_fills",
+          "Forwarded reads that brought a sector to a pending or present "
+          "replica",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_blocked_cooldown(
+          "l2_replica_blocked_cooldown",
+          "Forwarded reads at the threshold that the cooldown kept from "
+          "starting a replica",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_blocked_inflight(
+          "l2_replica_blocked_inflight",
+          "Forwarded reads at the threshold kept from starting a replica by "
+          "a cancelled replica's fills still in flight",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replication_window_resets(
+          "l2_replication_window_resets",
+          "Window expiries that discarded a forwarded-read count below the "
+          "threshold",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_cancels_nack(
+          "l2_replica_cancels_nack",
+          "Pending replicas given up: the owner nacked their fills",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_cancels_no_way(
+          "l2_replica_cancels_no_way",
+          "Pending replicas given up: no clean way at home to install them",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_cancels_write(
+          "l2_replica_cancels_write",
+          "Pending replicas cancelled by a write to the line",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_drops_evicted("l2_replica_drops_evicted",
+                               "Replicas evicted from home's L2",
+                               mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_drops_dir_conflict(
+          "l2_replica_drops_dir_conflict",
+          "Replicas dropped with their directory entry (directory conflict)",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_drops_home_write(
+          "l2_replica_drops_home_write",
+          "Replicas dropped because home DRAM took a kernel's write or "
+          "atomic to the line (owner nack, or a store the owner sent home)",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_drops_memcpy(
+          "l2_replica_drops_memcpy",
+          "Replicas dropped because a memcpy wrote the line",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_drops_owner_write(
+          "l2_replica_drops_owner_write",
+          "Replicas dropped by the owner's update (invalidate-on-write, or an "
+          "atomic)",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_drops_fill_race(
+          "l2_replica_drops_fill_race",
+          "Replicas dropped by an owner update that found fills in flight",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_drops_test("l2_replica_drops_test",
+                            "Replicas dropped by -l2_replication_test_drop_"
+                            "period (testing only)",
+                            mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_released(
+          "l2_replica_released",
+          "Present replicas left as home's own line when their directory "
+          "entry went away (owner gave the line up, or L2 invalidated)",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_dead_drops(
+          "l2_replica_dead_drops",
+          "Present replicas that ended (dropped or released) without serving "
+          "a read",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_fill_evictions(
+          "l2_replica_fill_evictions",
+          "Valid lines a replica fill evicted from home's L2",
+          mem_config->m_n_mem_sub_partition, 0),
+      l2_replica_fill_evicted_owned("l2_replica_fill_evicted_owned",
+                                    "Of those, migrated lines this bank owned",
+                                    mem_config->m_n_mem_sub_partition, 0),
+      link_read_requests("link_read_requests",
+                         "Chiplet link: read and atomic requests received",
+                         mem_config->m_n_mem_sub_partition, 0),
+      link_read_replies("link_read_replies",
+                        "Chiplet link: read and atomic replies (data) received",
+                        mem_config->m_n_mem_sub_partition, 0),
+      link_nacks("link_nacks", "Chiplet link: owner nacks received",
+                 mem_config->m_n_mem_sub_partition, 0),
+      link_writes("link_writes",
+                  "Chiplet link: stores and writebacks (data) received",
+                  mem_config->m_n_mem_sub_partition, 0),
+      link_write_acks("link_write_acks", "Chiplet link: write acks received",
+                      mem_config->m_n_mem_sub_partition, 0),
+      link_write_forwards("link_write_forwards",
+                          "Chiplet link: write forwards (data) received",
+                          mem_config->m_n_mem_sub_partition, 0),
+      link_control("link_control",
+                   "Chiplet link: migration/replication control messages "
+                   "received",
+                   mem_config->m_n_mem_sub_partition, 0),
+      link_bytes("link_bytes", "Chiplet link: bytes received (all kinds)",
+                 mem_config->m_n_mem_sub_partition, 0),
+      l2_read_path_reads("l2_read_path_reads",
+                         "Loads back at the SM, by L2 path (l2_read_path)",
+                         L2_PATH_N, 0),
+      l2_read_path_latency(
+          "l2_read_path_latency",
+          "Total load latency (cycles, issue to SM), by L2 path", L2_PATH_N, 0),
       dram_reads_per_mc("dram_reads_per_mc",
                         "DRAM read sectors per memory controller",
                         mem_config->m_n_mem, 0),
@@ -446,7 +572,93 @@ unsigned memory_stats_t::memlatstat_done(mem_fetch *mf) {
   return mf_latency;
 }
 
+void memory_stats_t::record_read_path(const mem_fetch *mf) {
+  // Loads only: write acks and atomics come back here too.
+  if (mf->get_type() != READ_REPLY || mf->isatomic()) return;
+  const enum l2_read_path p = mf->get_l2_read_path();
+  if (!m_memory_config->l2_migration_enabled) {
+    assert(p == L2_PATH_NONE);
+    return;
+  }
+  // With migration every load that reached the L2 is classified on its way.
+  assert(p != L2_PATH_NONE && p < L2_PATH_N && "load with no L2 read path");
+  const unsigned long long now =
+      m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle;
+  assert(now >= mf->get_timestamp());
+  ++l2_read_path_reads[p];
+  l2_read_path_latency[p] += now - mf->get_timestamp();
+}
+
+enum link_msg_kind memory_stats_t::classify_link_arrival(
+    const mem_fetch *mf, bool reply_queue, unsigned *bytes) const {
+  assert(bytes);
+  enum link_msg_kind kind;
+  if (reply_queue) {
+    if (mf->is_owner_nack()) {
+      // A nacked store goes back home with its data, to write home DRAM.
+      kind = LINK_NACK;
+      *bytes = mf->get_is_write() ? mf->size() : mf->get_ctrl_size();
+    } else if (mf->get_type() == READ_REPLY) {
+      kind = LINK_READ_REPLY;
+      *bytes = mf->size();
+    } else {
+      assert(mf->get_type() == WRITE_ACK);
+      kind = LINK_WRITE_ACK;
+      *bytes = mf->get_ctrl_size();
+    }
+  } else if (mf->is_migration_message()) {
+    // Header only, as modelled (a replica update carries no data here).
+    kind = LINK_CONTROL;
+    *bytes = mf->size();
+  } else if (mf->get_type() == WRITE_FORWARD) {
+    kind = LINK_WRITE_FORWARD;
+    *bytes = mf->size();
+  } else if (mf->get_type() == WRITE_REQUEST) {
+    kind = LINK_WRITE;
+    *bytes = mf->size();
+  } else {
+    assert(mf->get_type() == READ_REQUEST);
+    kind = LINK_READ_REQUEST;
+    *bytes = mf->get_ctrl_size();
+  }
+  assert(*bytes > 0);
+  return kind;
+}
+
+void memory_stats_t::record_link_arrival(enum link_msg_kind kind,
+                                         unsigned bytes, unsigned bank) {
+  assert(bank < m_memory_config->m_n_mem_sub_partition);
+  assert(bytes > 0);
+  switch (kind) {
+    case LINK_READ_REQUEST:
+      ++link_read_requests[bank];
+      break;
+    case LINK_READ_REPLY:
+      ++link_read_replies[bank];
+      break;
+    case LINK_NACK:
+      ++link_nacks[bank];
+      break;
+    case LINK_WRITE:
+      ++link_writes[bank];
+      break;
+    case LINK_WRITE_ACK:
+      ++link_write_acks[bank];
+      break;
+    case LINK_WRITE_FORWARD:
+      ++link_write_forwards[bank];
+      break;
+    case LINK_CONTROL:
+      ++link_control[bank];
+      break;
+    default:
+      assert(0 && "bad link message kind");
+  }
+  link_bytes[bank] += bytes;
+}
+
 void memory_stats_t::memlatstat_read_done(mem_fetch *mf) {
+  record_read_path(mf);
   if (m_memory_config->SST_mode) {
     // in SST mode, we just calculate mem latency
     unsigned mf_latency;

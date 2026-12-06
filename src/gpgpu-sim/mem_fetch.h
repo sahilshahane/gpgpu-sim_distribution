@@ -53,6 +53,24 @@ enum mf_type {
   MIGRATION_REPLICA_ACK,     // home -> owner
 };
 
+// The path a load took through the L2s (-l2_migration_enabled), for the
+// per-path load latency at the SM. Set once per SM request: at the first L2
+// access of its own bank that is not a reservation fail, or where the
+// migration directory routes it instead.
+enum l2_read_path {
+  L2_PATH_NONE = 0,
+  L2_PATH_LOCAL_HIT,      // home-local line, hit (not a replica)
+  L2_PATH_REPLICA_HIT,    // home-local migrated line, hit on home's replica
+  L2_PATH_LOCAL_MISS,     // home-local line, miss sent to this chiplet's DRAM
+  L2_PATH_OWNED_HIT,      // peer-homed line, hit in this chiplet's L2
+  L2_PATH_REMOTE,         // peer-homed line, miss sent to the peer chiplet
+  L2_PATH_MSHR_MERGED,    // merged into an outstanding fill (HIT_RESERVED)
+  L2_PATH_FWD_OWNER_HIT,  // home-local migrated line, served by the owner
+  L2_PATH_FWD_NACK,       // home-local migrated line, owner nacked, home DRAM
+  L2_PATH_N
+};
+extern const char *l2_read_path_name[L2_PATH_N];
+
 #define MF_TUP_BEGIN(X) enum X {
 #define MF_TUP(X) X
 #define MF_TUP_END(X) \
@@ -285,6 +303,13 @@ class mem_fetch {
     assert(m_type == MIGRATION_REPLICA_ACK);
     return m_replica_present;
   }
+  // See l2_read_path. Set once.
+  void set_l2_read_path(enum l2_read_path p) {
+    assert(p != L2_PATH_NONE && p < L2_PATH_N);
+    assert(m_l2_read_path == L2_PATH_NONE && "read path set twice");
+    m_l2_read_path = p;
+  }
+  enum l2_read_path get_l2_read_path() const { return m_l2_read_path; }
   int get_line_counter_delta() const { return m_line_counter_delta; }
   unsigned long long get_line_counter_alloc_time() const {
     return m_line_counter_alloc_time;
@@ -295,6 +320,7 @@ class mem_fetch {
   int m_line_counter_delta;
   unsigned long long m_line_counter_alloc_time;
 
+  enum l2_read_path m_l2_read_path;
   bool m_migrated_reply;
   bool m_replica_fill;
   unsigned long long m_replica_entry_id;

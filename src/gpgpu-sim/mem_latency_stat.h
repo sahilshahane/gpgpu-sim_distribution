@@ -37,6 +37,16 @@
 #include "stats.h"
 
 class memory_config;
+// Kinds of message on the chiplet link (memory_stats_t::link_*).
+enum link_msg_kind {
+  LINK_READ_REQUEST,
+  LINK_READ_REPLY,
+  LINK_NACK,
+  LINK_WRITE,
+  LINK_WRITE_ACK,
+  LINK_WRITE_FORWARD,
+  LINK_CONTROL,
+};
 class memory_stats_t {
  public:
   memory_stats_t(unsigned n_shader,
@@ -228,6 +238,69 @@ class memory_stats_t {
   Statistics::UInt64MultiUnitStatsCounter l2_replica_stale_acks;
   Statistics::UInt64MultiUnitStatsCounter l2_replica_cancels;
   Statistics::UInt64MultiUnitStatsCounter l2_replica_drops;
+
+  // Why the owner nacked a forwarded read (they sum to
+  // l2_migration_owner_nacks): what its L2 probe found.
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_owner_nacks_absent;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_owner_nacks_sector_miss;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_owner_nacks_reserved;
+  Statistics::UInt64MultiUnitStatsCounter l2_migration_owner_nacks_not_owned;
+  // l2_replica_requests split (they sum to it): forwarded reads that started
+  // a replica, and ones that brought another sector to a pending or present
+  // one.
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_triggers;
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_sector_fills;
+  // Forwarded reads at or past the threshold that could not start a replica.
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_blocked_cooldown;
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_blocked_inflight;
+  // Window expiries that threw away a count below the threshold.
+  Statistics::UInt64MultiUnitStatsCounter l2_replication_window_resets;
+  // l2_replica_cancels split (they sum to it).
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_cancels_nack;
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_cancels_no_way;
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_cancels_write;
+  // l2_replica_drops split (they sum to it).
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_drops_evicted;
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_drops_dir_conflict;
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_drops_home_write;
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_drops_memcpy;
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_drops_owner_write;
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_drops_fill_race;
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_drops_test;
+  // Present replicas whose directory entry went away without a drop (the
+  // owner gave the line up, or the L2 was invalidated).
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_released;
+  // Present replicas that ended (dropped or released) without serving a read.
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_dead_drops;
+  // Lines a replica fill evicted from home's L2, and how many of those were
+  // migrated lines this bank owned (their data then lives in no L2).
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_fill_evictions;
+  Statistics::UInt64MultiUnitStatsCounter l2_replica_fill_evicted_owned;
+
+  // Chiplet link traffic, counted at the receiving bank, by message kind;
+  // bytes are the packet sizes the SM interconnect would use (header only
+  // for read requests, acks, nacks and control messages).
+  Statistics::UInt64MultiUnitStatsCounter link_read_requests;
+  Statistics::UInt64MultiUnitStatsCounter link_read_replies;
+  Statistics::UInt64MultiUnitStatsCounter link_nacks;
+  Statistics::UInt64MultiUnitStatsCounter link_writes;
+  Statistics::UInt64MultiUnitStatsCounter link_write_acks;
+  Statistics::UInt64MultiUnitStatsCounter link_write_forwards;
+  Statistics::UInt64MultiUnitStatsCounter link_control;
+  Statistics::UInt64MultiUnitStatsCounter link_bytes;
+  // Classify a message as it is taken off a peer queue (before it may be
+  // deleted), then count it once it is actually popped.
+  enum link_msg_kind classify_link_arrival(const class mem_fetch *mf,
+                                           bool reply_queue,
+                                           unsigned *bytes) const;
+  void record_link_arrival(enum link_msg_kind kind, unsigned bytes,
+                           unsigned bank);
+
+  // Load latency at the SM by the path the read took through the L2s
+  // (-l2_migration_enabled), indexed by l2_read_path; unit 0 is unused.
+  Statistics::UInt64MultiUnitStatsCounter l2_read_path_reads;
+  Statistics::UInt64MultiUnitStatsCounter l2_read_path_latency;
+  void record_read_path(const class mem_fetch *mf);
 
   // DRAM traffic per memory controller
   Statistics::UInt64MultiUnitStatsCounter dram_reads_per_mc;
